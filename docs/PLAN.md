@@ -2,7 +2,7 @@
 
 - [x] **M0 Scaffold**: `go mod init`, Makefile (`build test lint run bench`), GitHub Actions CI running verify commands, README skeleton, docs/DESIGN.md with the architecture diagram in text.
 - [x] **M1 Single-node store**: in-memory map, `Put/Get/Delete`, mutex-safe. Unit tests including concurrent access under `-race`.
-- [ ] **M2 WAL + recovery**: append-only log with CRC, fsync policy flag, replay on startup, snapshot + log truncation. Tests: crash mid-write (truncate file bytes), corrupt CRC, replay equals pre-crash state.
+- [x] **M2 WAL + recovery**: append-only log with CRC, fsync policy flag, replay on startup, snapshot + log truncation. Tests: crash mid-write (truncate file bytes), corrupt CRC, replay equals pre-crash state.
 - [ ] **M3 HTTP API**: `PUT/GET/DELETE /kv/{key}`, `/health`, `/metrics` (plain counters). Table-driven handler tests.
 - [ ] **M4 Consistent hashing ring**: vnodes, `Lookup(key, n)` returns n distinct physical nodes. Tests: distribution balance (stddev), minimal key movement when a node joins or leaves.
 - [ ] **M5 Replication + quorum**: coordinator writes to N replicas, succeeds on W acks, reads from R and returns newest by timestamp. Tests with in-process fake nodes: slow node, dead node, partial failure.

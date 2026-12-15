@@ -56,3 +56,59 @@ One entry per milestone: what changed, why, trade-offs considered.
     Values will become timestamped entries when LWW replication needs them in
     M5, which is a localized change.
 
+## M2 - WAL + recovery (2026-12-16)
+
+- **What:** Added `internal/wal` (append-only log framed as big-endian uint32
+  length, uint32 IEEE CRC32, payload; replay and tail truncation; `always` /
+  `never` fsync policy; reset and close) and extended `internal/store` with
+  `Open`, WAL-backed `Put`/`Delete`, `Compact` (snapshot then WAL truncation),
+  and `Close`. The node binary now accepts `--data-dir` and `--fsync`, opens
+  and replays the store, and exits. Tests cover exact framing, truncating the
+  WAL at every byte boundary, corrupt CRC and length fields, mid-log corruption,
+  sync-failure rollback, snapshot and truncation crash windows, corrupt
+  snapshots, replay repair reporting, and concurrent durable reads, writes,
+  deletes, and compaction.
+- **Why:** An acknowledged write should survive a crash, and a torn tail should
+  never block startup or leave garbage in the recovered state. Appending to
+  the WAL before changing the map makes the default write path durable before
+  success is returned; snapshots keep the log from growing forever.
+- **Trade-offs:**
+  - WAL payloads are JSON with base64 byte arrays for keys and values instead
+    of raw strings. That preserves arbitrary bytes exactly and is simpler than
+    a custom binary codec, at the cost of larger records.
+  - A short header, short payload, invalid length, or trailing bad-CRC record
+    ends the valid prefix; the suffix is truncated and fsynced, and the repair
+    is exposed by `Store.ReplayResult()` (the binary warns on stderr). A
+    complete record with a bad CRC and later bytes after it is treated as
+    mid-log corruption and fails `Open` without truncating, protecting later
+    records. A corrupt length field in the middle can still look like a torn
+    tail and drop the suffix because there is no resync marker; this is a
+    documented limitation with a test. Complete records with bad JSON,
+    version, or operation (and corrupt snapshots) also fail `Open` instead of
+    being skipped.
+  - `always` is the default fsync policy. `never` avoids per-append fsync for
+    speed but does not promise machine-crash durability. Tail repair, snapshot
+    writes, directory syncs, and WAL reset always fsync.
+  - Writers take a writer mutex and readers take only the map's `RWMutex`, so
+    reads do not wait for fsync. `Compact` holds the writer mutex, copies the
+    map while reads continue, and blocks writers while the snapshot is written
+    and the WAL truncated. Compaction is manual, not size-triggered.
+  - Compaction order is snapshot fsync, atomic rename, directory fsync, then
+    WAL truncate and fsync. A crash between rename and truncation replays old
+    absolute operations over the new snapshot; replay is idempotent, so this is
+    safe. Any future non-idempotent record type must preserve this property.
+  - `Put` now returns an error and `Delete` returns `(bool, error)`. In-memory
+    stores still return nil errors; durable stores propagate WAL failures and
+    leave the map unchanged. A WAL write or sync failure rolls the file back to
+    its previous valid size and syncs the rollback before returning, so a
+    reported-failed write does not replay after restart. The log is then
+    poisoned until compaction resets it or the store is reopened; if rollback
+    itself fails, the error reports that the record may replay and the outcome
+    is uncertain.
+  - Deleting a missing key writes no WAL record. M5 will need tombstones for
+    replica repair, so deletes will be revisited.
+  - `wal.Open` returns all valid payloads in memory during recovery, and every
+    log byte is scanned from the start; compaction bounds that growth. No
+    file lock guards a data directory yet (M7 should add one), and there is no
+    group commit or background compaction (M8 can measure whether they help).
+

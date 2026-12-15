@@ -4,9 +4,10 @@ Target: a Dynamo-style distributed, fault-tolerant key-value store written in
 Go. Planned features are consistent hashing, replication with quorum reads and
 writes, a write-ahead log, failure detection, and repair.
 
-> **Status: M1 In-memory store.** `internal/store` implements a mutex-safe
-> in-memory key-value store. The node binary is still a placeholder; the WAL,
-> HTTP API, and replication are not implemented yet. See
+> **Status: M2 WAL + recovery.** `internal/store` provides a mutex-safe
+> in-memory store with optional durability through a CRC-checked WAL and
+> snapshots (`internal/wal`). The node binary opens/replays the store and
+> exits; the HTTP API and replication are not implemented yet. See
 > [docs/PLAN.md](docs/PLAN.md) for the milestone order.
 
 ## Requirements
@@ -21,8 +22,12 @@ writes, a write-ahead log, failure detection, and repair.
 | `make build` | Builds the node binary at `build/distkv`. |
 | `make test` | Runs all tests with the race detector. |
 | `make lint` | Fails if `gofmt -l .` reports files, then runs `go vet ./...`. |
-| `make run` | Runs the placeholder node binary. |
+| `make run` | Opens/replays the store under `data/` and exits; serving arrives in M3. |
 | `make bench` | Placeholder benchmark target; replaced when `cmd/bench` arrives in M8. |
+
+The node binary accepts `--data-dir` (default `data`) and `--fsync` (`always`,
+the default, or `never`). At M2 it validates flags, opens and replays the store,
+then exits.
 
 Run the verification commands directly:
 
@@ -35,13 +40,13 @@ Note that `gofmt -l .` exits successfully even when it lists unformatted files;
 
 ## Layout
 
-Implemented: `internal/store` (mutex-safe in-memory map). Everything else
-below is planned.
+Implemented: `internal/store` (in-memory map, snapshots, compaction) and
+`internal/wal` (CRC-framed append-only log). Everything else below is planned.
 
 ```text
-cmd/distkv/             node binary (placeholder)
+cmd/distkv/             node entrypoint (opens/replays storage, then exits)
 cmd/bench/              load generator
-internal/store/         in-memory map (WAL, snapshot, compaction planned)
+internal/store/         in-memory map, snapshot/compaction, WAL integration
 internal/wal/           append-only log with CRC and replay
 internal/ring/          consistent hash ring with virtual nodes
 internal/replication/   quorum coordinator, read repair, hinted handoff

@@ -36,7 +36,10 @@ func TestConcurrentDisjointKeys(t *testing.T) {
 					for i := 0; i < iterations; i++ {
 						key := fmt.Sprintf("g%d-i%d", g, i)
 						value := fmt.Sprintf("v%d-%d", g, i)
-						s.Put(key, value)
+						if err := s.Put(key, value); err != nil {
+							t.Errorf("Put(%q, %q) error = %v", key, value, err)
+							return
+						}
 						if got, ok := s.Get(key); !ok || got != value {
 							t.Errorf("Get(%q) = (%q, %v), want (%q, true)", key, got, ok, value)
 							return
@@ -84,7 +87,10 @@ func TestConcurrentContendedKey(t *testing.T) {
 			<-start
 			for i := 0; i < iterations; i++ {
 				value := fmt.Sprintf("v%d-%d", g, i)
-				s.Put(key, value)
+				if err := s.Put(key, value); err != nil {
+					t.Errorf("Put(%q, %q) error = %v", key, value, err)
+					return
+				}
 				got, ok := s.Get(key)
 				if !ok {
 					t.Errorf("Get(%q) = (_, false), want a written value", key)
@@ -125,7 +131,7 @@ func TestConcurrentMixedOperations(t *testing.T) {
 	s := store.New()
 	for r := 0; r < lanes; r++ {
 		for k := 0; k < keysPerLane; k++ {
-			s.Put(fmt.Sprintf("read-%d-%d", r, k), fmt.Sprintf("read-value-%d-%d", r, k))
+			mustPut(t, s, fmt.Sprintf("read-%d-%d", r, k), fmt.Sprintf("read-value-%d-%d", r, k))
 		}
 	}
 
@@ -156,7 +162,10 @@ func TestConcurrentMixedOperations(t *testing.T) {
 				k := i % keysPerLane
 				key := fmt.Sprintf("write-%d-%d", r, k)
 				value := fmt.Sprintf("write-value-%d-%d-%d", r, k, i)
-				s.Put(key, value)
+				if err := s.Put(key, value); err != nil {
+					t.Errorf("Put(%q, %q) error = %v", key, value, err)
+					return
+				}
 				if got, ok := s.Get(key); !ok || got != value {
 					t.Errorf("Get(%q) = (%q, %v), want (%q, true)", key, got, ok, value)
 					return
@@ -171,12 +180,25 @@ func TestConcurrentMixedOperations(t *testing.T) {
 				k := i % keysPerLane
 				key := fmt.Sprintf("delete-%d-%d", r, k)
 				value := fmt.Sprintf("delete-value-%d-%d-%d", r, k, i)
-				s.Put(key, value)
-				if !s.Delete(key) {
+				if err := s.Put(key, value); err != nil {
+					t.Errorf("Put(%q, %q) error = %v", key, value, err)
+					return
+				}
+				existed, err := s.Delete(key)
+				if err != nil {
+					t.Errorf("Delete(%q) error = %v", key, err)
+					return
+				}
+				if !existed {
 					t.Errorf("first Delete(%q) = false, want true", key)
 					return
 				}
-				if s.Delete(key) {
+				existed, err = s.Delete(key)
+				if err != nil {
+					t.Errorf("second Delete(%q) error = %v", key, err)
+					return
+				}
+				if existed {
 					t.Errorf("second Delete(%q) = true, want false", key)
 					return
 				}
@@ -236,16 +258,24 @@ func TestConcurrentSharedKeyPutDeleteGet(t *testing.T) {
 			<-start
 			for i := 0; i < iterations; i++ {
 				value := fmt.Sprintf("v%d-%d", g, i)
-				s.Put(key, value)
+				if err := s.Put(key, value); err != nil {
+					t.Errorf("Put(%q, %q) error = %v", key, value, err)
+					return
+				}
 				if got, ok := s.Get(key); ok {
 					if _, valid := allowed[got]; !valid {
 						t.Errorf("Get(%q) = %q, want one of the written values", key, got)
 						return
 					}
 				}
-				s.Delete(key)
+				if _, err := s.Delete(key); err != nil {
+					t.Errorf("Delete(%q) error = %v", key, err)
+					return
+				}
 			}
-			s.Delete(key)
+			if _, err := s.Delete(key); err != nil {
+				t.Errorf("final Delete(%q) error = %v", key, err)
+			}
 		}(g)
 	}
 
