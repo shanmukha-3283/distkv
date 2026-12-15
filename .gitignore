@@ -1,0 +1,13 @@
+.env
+.env.*
+*.log
+.DS_Store
+build/
+target/
+node_modules/
+dist/
+.venv/
+__pycache__/
+cdk.out/
+data/
+*.wal
