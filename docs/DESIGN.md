@@ -1,9 +1,10 @@
 # distkv design
 
-> **Status: M2 WAL + recovery.** `internal/store` implements a mutex-safe
-> in-memory map with optional durability through `internal/wal` and snapshots.
-> The distributed architecture and request flow below remain the target
-> design for later milestones in [PLAN.md](PLAN.md).
+> **Status: M3 HTTP API.** `internal/store` implements a mutex-safe map with
+> optional WAL/snapshot durability, `internal/wal` provides the log, and
+> `internal/api` plus `cmd/distkv` serve the single-node HTTP API. The
+> distributed architecture and request flow below remain the target design for
+> later milestones in [PLAN.md](PLAN.md).
 
 ## Goal
 
@@ -77,8 +78,8 @@ no newer record can be lost by the truncation. Compaction is manual in M2.
 **Fsync policy.** `always` (the default) fsyncs every append. `never` skips
 per-append fsync for speed but does not promise machine-crash durability; tail
 repair, snapshot writes, directory syncs, and WAL reset always fsync. The node
-binary exposes this as `--fsync` along with `--data-dir`, opens/replays the
-store, and exits until the HTTP API lands in M3.
+binary exposes this as `--fsync` along with `--data-dir` and `--addr` (see M3
+below).
 
 **Limits.** A complete record with a bad CRC and later bytes fails startup
 without truncating, but a corrupt length field in the middle (or a bad CRC in
@@ -86,6 +87,74 @@ the final record) still truncates from the first invalid record onward because
 there is no resync marker. There is no file lock yet, so only one process
 should use a data directory (M7). There is no group commit or background
 compaction; M8 can measure whether either is worthwhile.
+
+## Implemented in M3: HTTP API and node lifecycle
+
+`internal/api.Handler` wraps a small `Store` interface (`Put`, `Get`,
+`Delete`) and routes requests with Go 1.22 method-and-path patterns. The
+durable `*store.Store` satisfies it directly; tests can inject a fake store to
+exercise error paths. `cmd/distkv` builds the handler around the opened store
+and serves it with `net/http`.
+
+The API is deliberately small and uses raw request/response bodies for values:
+
+| Request | Response |
+| --- | --- |
+| `PUT /kv/{key}` | Raw request body becomes the value. `204 No Content`; empty body is an empty value; bodies over the limit are `413`. |
+| `GET /kv/{key}` | `200 OK` with raw bytes and `application/octet-stream`; missing key is `404`. |
+| `DELETE /kv/{key}` | `204 No Content` if present; missing key is `404`. |
+| `GET /health` | `200 OK` with `{"status":"ok"}`. |
+| `GET /metrics` | `200 OK` with Prometheus-style plain-text counters. |
+| `/kv/` | `400 Bad Request` with a JSON error for GET/PUT/DELETE; other methods are `405`. |
+
+Error responses are JSON `{"error":"..."}` with constant messages; store
+errors become a generic `500` and do not leak file paths or WAL details. The
+server logs the operation, key, and underlying error for a store failure, never
+the value. Wrong methods return `405` with an `Allow` header, and unknown paths
+return JSON `404`. Keys are single decoded path segments via
+`r.PathValue("key")`; an escaped slash inside a key (for example `a%2Fb`) works
+and is not treated as a nested path, but a key that is exactly `/` cannot be
+represented because `/kv/` is the empty-key route. Keys `.` and `..` should also
+be escaped. Query strings are ignored. `HEAD` is rejected explicitly with `405`
+because `GET` patterns also match it.
+
+**Metrics.** Each `/metrics` response prints fixed-order, label-free counters
+for total HTTP requests, 5xx responses, bad KV requests (400/413), store
+errors, and successful/missed PUT/GET/DELETE operations. They are `atomic.Uint64`
+values so handlers and scrapes can run concurrently without a shared mutex. A
+scrape loads counters independently, so values can be slightly inconsistent
+across lines; `/metrics` also counts its own request. The 5xx counter observes
+the final response status rather than only store errors. There are no labels,
+histograms, or per-status counters yet because plain counters are enough for
+M3.
+
+**Node lifecycle.** `cmd/distkv` keeps `--data-dir` and `--fsync` and adds
+`--addr` (default `127.0.0.1:8080`) and `--max-value-bytes` (default 1 MiB);
+`--id`, `--peers`, `--n`, `--r`, and `--w` wait for the milestones that use
+them. After opening/replaying the store (and warning about any repaired WAL
+tail), it binds the address, prints the listening address (warning if it is
+non-loopback), and serves with server read-header, read, write, and idle
+timeouts. `PUT` bodies are capped with `http.MaxBytesReader` before reading; the
+default can be raised or lowered with the flag as needed.
+
+On the first SIGINT/SIGTERM it calls `http.Server.Shutdown` with a bounded
+timeout, restores default signal handling so a second signal can terminate a
+stuck process, forces `Close` if draining expires, waits for `Serve` to return,
+and then closes the store under a bounded timeout too. That order means
+in-flight handlers normally finish before the WAL closes, while a slow WAL sync
+cannot hold process shutdown forever. If store close times out, the process
+returns a nonzero exit code.
+
+**Trade-offs and limits.** Raw bodies preserve arbitrary bytes (including NUL
+and invalid UTF-8) and are simple with `curl`, but later replication metadata
+(timestamps, node IDs) will need headers or an envelope. The 1 MiB body cap
+protects memory but rejects larger single values unless the operator changes
+the flag; there is no streaming path yet. `DELETE` of a missing key returns
+`404` for clarity even though it is idempotent. Health reports that the process
+is alive, not that the disk or WAL is healthy. There is no authentication or
+TLS; the default listens only on loopback, so exposing the node requires an
+explicit non-loopback `--addr` (which logs a warning). One process per data
+directory is assumed until a file lock arrives in M7.
 
 ## Target architecture
 
@@ -144,7 +213,7 @@ trade-off and its limits will be expanded in M8.
 | --- | --- | --- |
 | `internal/store` | Mutex-safe in-memory map (M1), WAL-backed durability, snapshots, and compaction (M2). | M1, M2 |
 | `internal/wal` | Append-only log, fsync policy, CRC-checked replay and tail repair. | M2 |
-| `internal/api` | `/kv/{key}`, `/health`, `/metrics`, `/ring` handlers. | M3 |
+| `internal/api` | `/kv/{key}`, `/health`, `/metrics` handlers and plain counters (M3); `/ring` later. | M3 |
 | `internal/ring` | Consistent hash ring with virtual nodes. | M4 |
 | `internal/replication` | Quorum coordinator, read repair, hinted handoff. | M5, M6 |
 | `internal/failure` | Heartbeat-based suspect/down detection. | M6 |

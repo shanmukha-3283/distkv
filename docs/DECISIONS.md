@@ -112,3 +112,61 @@ One entry per milestone: what changed, why, trade-offs considered.
     file lock guards a data directory yet (M7 should add one), and there is no
     group commit or background compaction (M8 can measure whether they help).
 
+## M3 - HTTP API (2026-12-16)
+
+- **What:** Added `internal/api` with `PUT/GET/DELETE /kv/{key}`, `GET /health`,
+  and `GET /metrics`; table-driven handler tests, fake-store error tests,
+  body-limit/413 tests, logged-error tests, `httptest` integration tests,
+  concurrent request/scrape tests, and CLI lifecycle tests. `cmd/distkv` now
+  serves HTTP on `--addr` (default `127.0.0.1:8080`), keeps
+  `--data-dir`/`--fsync`, adds `--max-value-bytes` (default 1 MiB), prints the
+  listening address, and shuts down on SIGINT/SIGTERM with bounded HTTP drain
+  and bounded store close. `docs/PLAN.md` M3 is ticked and README/DESIGN
+  describe the API.
+- **Why:** M3 exposes the durable single-node store over HTTP with explicit
+  status codes, raw byte values, safe resource bounds, useful server-side error
+  logging, and simple counters that later milestones and benchmarks can build
+  on.
+- **Trade-offs:**
+  - Values are raw request/response bytes (`application/octet-stream`), which
+    preserves arbitrary data and is easy to use, but M5 will need timestamps
+    and node IDs, requiring headers or a new envelope.
+  - `PUT` returns `204`, missing `GET` returns `404`, missing `DELETE` returns
+    `404`, `/kv/` returns `400` for GET/PUT/DELETE and `405` otherwise, and
+    oversized PUT bodies return `413`. Returning `404` for a repeated `DELETE`
+    is less idempotent for clients than `204`, but exposes whether a key was
+    present.
+  - `PUT` bodies are capped at 1 MiB by default via `http.MaxBytesReader` and
+    `--max-value-bytes`. This prevents an unbounded upload from exhausting
+    memory, at the cost of rejecting larger values and still holding the
+    accepted body in memory/WAL. There is no streaming path yet.
+  - Errors are small JSON objects with fixed messages; store failures return a
+    generic `500` so WAL paths are not leaked, while the server logs the
+    operation, key, and underlying error (never the value). The logger defaults
+    to `log.Default()` and is injectable for tests.
+  - Routing uses Go 1.22 method/path patterns and `PathValue`; `HEAD` is
+    explicitly rejected with `405` on all routes, including `/kv/`. Keys are
+    single decoded path segments: an escaped slash inside a key works, but a key
+    that is exactly `/` cannot be represented because `/kv/` is the empty-key
+    route; `.` and `..` also need escaping.
+  - Metrics are fixed-order, label-free atomic counters. They avoid locks and
+    unbounded label cardinality, but a scrape is not a cross-counter snapshot
+    and `/metrics` counts its own request. The 5xx counter observes the final
+    response status; bad KV requests counts 400/413.
+  - There is no authentication or TLS. The default address is loopback-only
+    (`127.0.0.1:8080`); binding a non-loopback address requires an explicit
+    `--addr` and prints a warning. One process per data directory is assumed
+    until a file lock arrives in M7.
+  - `cmd/distkv` closes the store only after `Serve` returns and graceful
+    shutdown completes. HTTP draining is bounded; if draining times out,
+    connections are force-closed and cleanup still bounds waiting for the store
+    close (a stuck WAL sync could otherwise hold its writer mutex). The first
+    signal restores default signal handling, so a second signal can terminate a
+    stuck process.
+  - `GET`/`PUT`/`DELETE` request context cancellation and server read/write
+    timeouts bound slow clients, but WAL fsyncs are not context-aware yet. The
+    bounded close handles that during shutdown; making store writes
+    cancellable is deferred.
+  - `--id`, `--peers`, `--n`, `--r`, and `--w` remain unregistered until the
+    milestones that use them; unknown flags fail with exit code 2.
+

@@ -4,11 +4,12 @@ Target: a Dynamo-style distributed, fault-tolerant key-value store written in
 Go. Planned features are consistent hashing, replication with quorum reads and
 writes, a write-ahead log, failure detection, and repair.
 
-> **Status: M2 WAL + recovery.** `internal/store` provides a mutex-safe
-> in-memory store with optional durability through a CRC-checked WAL and
-> snapshots (`internal/wal`). The node binary opens/replays the store and
-> exits; the HTTP API and replication are not implemented yet. See
-> [docs/PLAN.md](docs/PLAN.md) for the milestone order.
+> **Status: M3 HTTP API.** `internal/store` provides a mutex-safe store with
+> optional durability through a CRC-checked WAL and snapshots (`internal/wal`).
+> `internal/api` and `cmd/distkv` serve a single-node HTTP API (`/kv/{key}`,
+> `/health`, `/metrics`). Consistent hashing, replication, and failure recovery
+> are not implemented yet. See [docs/PLAN.md](docs/PLAN.md) for the milestone
+> order.
 
 ## Requirements
 
@@ -22,12 +23,16 @@ writes, a write-ahead log, failure detection, and repair.
 | `make build` | Builds the node binary at `build/distkv`. |
 | `make test` | Runs all tests with the race detector. |
 | `make lint` | Fails if `gofmt -l .` reports files, then runs `go vet ./...`. |
-| `make run` | Opens/replays the store under `data/` and exits; serving arrives in M3. |
+| `make run` | Serves HTTP on `127.0.0.1:8080` with storage under `data/`. |
 | `make bench` | Placeholder benchmark target; replaced when `cmd/bench` arrives in M8. |
 
-The node binary accepts `--data-dir` (default `data`) and `--fsync` (`always`,
-the default, or `never`). At M2 it validates flags, opens and replays the store,
-then exits.
+The node binary accepts `--addr` (default `127.0.0.1:8080`), `--data-dir`
+(default `data`), `--fsync` (`always`, the default, or `never`), and
+`--max-value-bytes` (default 1 MiB). It opens/replays the store, serves
+`PUT/GET/DELETE /kv/{key}`, `GET /health`, and `GET /metrics`, and shuts down on
+SIGINT/SIGTERM. Values are raw request/response bytes; missing reads and deletes
+return `404`, oversized PUTs return `413`, and errors are JSON. Binding a
+non-loopback address prints a warning; run one process per data directory.
 
 Run the verification commands directly:
 
@@ -40,18 +45,19 @@ Note that `gofmt -l .` exits successfully even when it lists unformatted files;
 
 ## Layout
 
-Implemented: `internal/store` (in-memory map, snapshots, compaction) and
-`internal/wal` (CRC-framed append-only log). Everything else below is planned.
+Implemented: `internal/store` (in-memory map, snapshots, compaction),
+`internal/wal` (CRC-framed append-only log), and `internal/api` (HTTP handlers
+and counters). Everything else below is planned.
 
 ```text
-cmd/distkv/             node entrypoint (opens/replays storage, then exits)
+cmd/distkv/             node entrypoint and HTTP server lifecycle
 cmd/bench/              load generator
 internal/store/         in-memory map, snapshot/compaction, WAL integration
 internal/wal/           append-only log with CRC and replay
 internal/ring/          consistent hash ring with virtual nodes
 internal/replication/   quorum coordinator, read repair, hinted handoff
 internal/failure/       heartbeat-based failure detector
-internal/api/           HTTP + JSON handlers
+internal/api/           single-node HTTP handlers and plain counters
 deploy/                 Docker Compose cluster
 scripts/chaos.sh        kill/restart nodes during load
 docs/                   PLAN, DESIGN, DECISIONS, RESULTS
