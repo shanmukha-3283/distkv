@@ -584,6 +584,23 @@ func TestVersionedReplayIgnoresTornWALTail(t *testing.T) {
 	}
 }
 
+func TestSnapshotEntriesIncludesTombstonesAndCopiesMap(t *testing.T) {
+	s := store.New()
+	v1 := store.Version{Timestamp: 10, NodeID: "n1"}
+	v2 := store.Version{Timestamp: 20, NodeID: "n1"}
+	mustPutVersioned(t, s, "k1", store.Entry{Value: "v1", Version: v1}, true)
+	mustDeleteVersioned(t, s, "k2", v2, true)
+
+	snap := s.SnapshotEntries()
+	if len(snap) != 2 || snap["k1"].Value != "v1" || !snap["k2"].Tombstone {
+		t.Fatalf("SnapshotEntries() = %+v, want k1 and tombstone k2", snap)
+	}
+	snap["k1"] = store.Entry{Value: "mutated"}
+	if got, _ := s.GetVersioned("k1"); got.Value != "v1" {
+		t.Fatal("mutating SnapshotEntries() map affected store")
+	}
+}
+
 func mustPutVersioned(t *testing.T, s *store.Store, key string, entry store.Entry, wantApplied bool) {
 	t.Helper()
 	applied, err := s.PutVersioned(key, entry)

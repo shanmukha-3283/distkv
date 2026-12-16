@@ -4,16 +4,16 @@ Target: a Dynamo-style distributed, fault-tolerant key-value store written in
 Go. Planned features are consistent hashing, replication with quorum reads and
 writes, a write-ahead log, failure detection, and repair.
 
-> **Status: M8 benchmarks + docs complete.** `internal/store` provides a
-> mutex-safe store with versioned LWW entries, tombstones, WAL/snapshot
+> **Status: M9 complete (Merkle-tree anti-entropy).** `internal/store` provides
+> a mutex-safe store with versioned LWW entries, tombstones, WAL/snapshot
 > durability (`internal/wal`), and directory locking; `internal/ring` maps keys
 > to ordered replica lists; `internal/failure` detects `Alive`/`Suspect`/`Down`
 > peers via heartbeats; `internal/replication` provides quorum coordination with
-> read repair and hinted handoff; `internal/api` + `cmd/distkv` +
+> read repair and hinted handoff; `internal/merkle` performs periodic
+> Merkle-tree anti-entropy sync; `internal/api` + `cmd/distkv` +
 > `deploy/docker-compose.yml` run a 3-node HTTP+JSON cluster; and `cmd/bench`
 > measures throughput, p50/p95/p99 latencies, and recovery time (recorded in
-> [docs/RESULTS.md](docs/RESULTS.md)). See [docs/PLAN.md](docs/PLAN.md) for
-> stretch items (`M9`).
+> [docs/RESULTS.md](docs/RESULTS.md)). See [docs/PLAN.md](docs/PLAN.md).
 
 ## Requirements
 
@@ -59,8 +59,8 @@ Note that `gofmt -l .` exits successfully even when it lists unformatted files;
 ## Layout
 
 Implemented: `internal/store`, `internal/wal`, `internal/api`, `internal/ring`,
-`internal/failure`, `internal/replication`, `cmd/distkv`, `cmd/bench`,
-`Dockerfile`, `deploy/docker-compose.yml`, and `scripts/chaos.sh`.
+`internal/failure`, `internal/replication`, `internal/merkle`, `cmd/distkv`,
+`cmd/bench`, `Dockerfile`, `deploy/docker-compose.yml`, and `scripts/chaos.sh`.
 
 ```text
 cmd/distkv/             single-node and replicated cluster entrypoint
@@ -70,7 +70,8 @@ internal/wal/           append-only log with CRC and replay
 internal/ring/          consistent hash ring with virtual nodes
 internal/replication/   quorum coordinator, read repair, and hinted handoff
 internal/failure/       heartbeat-based failure detector (Alive/Suspect/Down)
-internal/api/           client/internal HTTP handlers, /ring, /metrics, peer client
+internal/merkle/        Merkle tree and periodic anti-entropy sync
+internal/api/           client/internal HTTP handlers, /ring, /metrics, peer clients
 deploy/                 Docker Compose 3-node cluster
 scripts/chaos.sh        kill/restart node3 during load and verify convergence
 docs/                   PLAN, DESIGN, DECISIONS, RESULTS

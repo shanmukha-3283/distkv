@@ -21,6 +21,7 @@ import (
 
 	"distkv/internal/api"
 	"distkv/internal/failure"
+	"distkv/internal/merkle"
 	"distkv/internal/replication"
 	"distkv/internal/ring"
 	"distkv/internal/store"
@@ -30,9 +31,10 @@ import (
 const defaultAddr = "127.0.0.1:8080"
 
 var (
-	shutdownTimeout       = 5 * time.Second
-	defaultDetectorConfig = failure.DefaultConfig()
-	defaultHintInterval   = 500 * time.Millisecond
+	shutdownTimeout            = 5 * time.Second
+	defaultDetectorConfig      = failure.DefaultConfig()
+	defaultHintInterval        = 500 * time.Millisecond
+	defaultAntiEntropyInterval = 5 * time.Second
 )
 
 type listenFunc func(network, address string) (net.Listener, error)
@@ -271,6 +273,7 @@ func setupCluster(
 	}
 
 	replicas := make(map[string]replication.Replica, len(nodeIDs))
+	merklePeers := make(map[string]merkle.Peer)
 	remotePeers := make(map[string]string)
 	remoteIDs := make([]string, 0, len(nodeIDs))
 	for _, id := range nodeIDs {
@@ -286,7 +289,12 @@ func setupCluster(
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		mc, err := api.NewPeerMerkleClient(nodeID, peers[id], peerClient)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		replicas[id] = rep
+		merklePeers[id] = mc
 		remotePeers[id] = peers[id]
 		remoteIDs = append(remoteIDs, id)
 	}
@@ -307,10 +315,23 @@ func setupCluster(
 			return nil, nil, nil, fmt.Errorf("create failure detector: %w", err)
 		}
 		clusterCtx, clusterStop = context.WithCancel(context.Background())
+		var bgWG sync.WaitGroup
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			_ = detector.Run(clusterCtx)
+		}()
+		if defaultAntiEntropyInterval > 0 {
+			bgWG.Add(1)
+			go func() {
+				defer bgWG.Done()
+				runAntiEntropy(clusterCtx, s, hashRing, n, nodeID, remoteIDs, merklePeers, detector, defaultAntiEntropyInterval)
+			}()
+		}
 		detectorDone = make(chan struct{})
 		go func() {
 			defer close(detectorDone)
-			_ = detector.Run(clusterCtx)
+			bgWG.Wait()
 		}()
 	}
 
@@ -346,6 +367,48 @@ func setupCluster(
 		Detector: detector,
 	}
 	return coord, detectorDone, clusterStop, nil
+}
+
+func runAntiEntropy(
+	ctx context.Context,
+	s *store.Store,
+	r *ring.Ring,
+	n int,
+	localID string,
+	remoteIDs []string,
+	merklePeers map[string]merkle.Peer,
+	detector *failure.Detector,
+	interval time.Duration,
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			for _, peerID := range remoteIDs {
+				if ctx.Err() != nil {
+					return
+				}
+				if detector != nil {
+					if st, ok := detector.State(peerID); ok && st != failure.Alive {
+						continue
+					}
+				}
+				syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_, _ = merkle.SyncPeer(
+					syncCtx,
+					s,
+					api.SharedKeyFilter(r, n, localID, peerID),
+					merkle.DefaultBuckets,
+					merklePeers[peerID],
+				)
+				cancel()
+			}
+		}
+	}
 }
 
 func parsePeers(raw string) (map[string]string, error) {

@@ -13,8 +13,8 @@ Only real, reproducible numbers measured locally with `cmd/bench` and `go test`.
 ## Test Suite (`-race`)
 
 - **Command:** `go test -race -count=1 ./...` (counted with `-v`)
-- **Result:** 8 Go packages passed (`cmd/bench`, `cmd/distkv`, `internal/api`, `internal/failure`, `internal/replication`, `internal/ring`, `internal/store`, `internal/wal`)
-- **Counts:** 144 top-level test functions (311 total passing test and subtest cases), 0 failed, 0 skipped, `-race` clean.
+- **Result:** 9 Go packages passed (`cmd/bench`, `cmd/distkv`, `internal/api`, `internal/failure`, `internal/merkle`, `internal/replication`, `internal/ring`, `internal/store`, `internal/wal`)
+- **Counts:** 151 top-level test functions (318 total passing test and subtest cases), 0 failed, 0 skipped, `-race` clean.
 
 ## Throughput and Latency (1, 3, and 5 Nodes)
 

@@ -471,3 +471,35 @@ One entry per milestone: what changed, why, trade-offs considered.
     host, so they capture serialization, WAL fsync, and HTTP fan-out overhead
     without real cross-host network RTT.
 
+## M9 - Stretch: Merkle-tree anti-entropy (2026-12-17)
+
+- **What:** Added `Store.SnapshotEntries` in `internal/store`, added
+  `internal/merkle` (`Tree`, `BuildTree`, `TreeFromNodes`, `Diff`,
+  `BucketEntries`, `SyncPeer` with `DefaultBuckets = 64` SHA-256 leaf buckets),
+  added `GET /internal/merkle` and `GET /internal/merkle/bucket/{bucket}` in
+  `internal/api` plus `PeerMerkleClient` and `SharedKeyFilter`, and wired a
+  periodic background anti-entropy sync loop (`defaultAntiEntropyInterval = 5s`)
+  into `cmd/distkv` skipping non-`Alive` peers. Added unit tests in
+  `internal/merkle/tree_test.go` and `sync_test.go`, HTTP Merkle sync tests in
+  `internal/api/cluster_test.go`, and an end-to-end cold-key convergence test
+  (`TestClusterAntiEntropyConvergesColdKey`) in `cmd/distkv/cluster_test.go`.
+- **Why:** Hinted handoff stores hints in memory and read repair only heals keys
+  that clients read; Merkle-tree anti-entropy closes that gap by periodically
+  comparing compact tree hashes with peers and reconciling only differing
+  buckets so even cold keys recover after lost hints or silent partitions.
+- **Trade-offs:**
+  - Chose a fixed 64-bucket SHA-256 hash tree over full dynamic key-range
+    splitting. With 64 buckets, the entire tree is ~4 KB (127 hashes × 32
+    bytes), sends in one JSON response, and isolates diffs to ~1/64th of the
+    keyspace without range-split coordination; the cost is that a differing
+    bucket transfers all keys in that 1/64th slice.
+  - Trees are built on demand from `SnapshotEntries()` scoped to keys whose
+    `N`-replica preference list contains both the local and remote node
+    (`SharedKeyFilter`). Building on demand avoids maintaining an incremental
+    on-write tree inside `store`, at the cost of `O(K log K)` hashing per
+    periodic sync round (every 5s), which is fine for small clusters and
+    thousands of keys.
+  - Chose Merkle-tree anti-entropy over SWIM gossip or single-key Raft so the
+    cluster completes the full Dynamo anti-entropy story (quorum + hinted
+    handoff + read repair + Merkle anti-entropy) using stdlib only.
+

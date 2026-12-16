@@ -79,6 +79,19 @@ func (s *Store) GetVersioned(key string) (entry Entry, ok bool) {
 	return entry, ok
 }
 
+// SnapshotEntries returns a shallow copy of all stored entries (including
+// tombstones) for anti-entropy synchronization.
+func (s *Store) SnapshotEntries() map[string]Entry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make(map[string]Entry, len(s.data))
+	for k, v := range s.data {
+		out[k] = v
+	}
+	return out
+}
+
 func (s *Store) putVersioned(key string, entry Entry) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()

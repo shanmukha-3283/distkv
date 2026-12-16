@@ -11,8 +11,10 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 
 	"distkv/internal/failure"
+	"distkv/internal/merkle"
 	"distkv/internal/replication"
 	"distkv/internal/ring"
 	"distkv/internal/store"
@@ -33,6 +35,7 @@ type Store interface {
 type VersionedStore interface {
 	PutVersioned(key string, entry store.Entry) (applied bool, err error)
 	GetVersioned(key string) (entry store.Entry, ok bool)
+	SnapshotEntries() map[string]store.Entry
 }
 
 // Coordinator routes client KV operations across replicated nodes.
@@ -180,6 +183,11 @@ func NewWithOptions(st Store, opts Options) *Handler {
 		mux.HandleFunc("GET /internal/kv/{$}", h.handleInternalEmptyKey)
 		mux.HandleFunc("/internal/kv/{$}", h.handleInternalMethodNotAllowed)
 		mux.HandleFunc("/internal/kv", h.handleNotFound)
+
+		mux.HandleFunc("GET /internal/merkle", h.handleInternalMerkleTree)
+		mux.HandleFunc("/internal/merkle", h.handleGetOnlyMethodNotAllowed)
+		mux.HandleFunc("GET /internal/merkle/bucket/{bucket}", h.handleInternalMerkleBucket)
+		mux.HandleFunc("/internal/merkle/bucket/{bucket}", h.handleGetOnlyMethodNotAllowed)
 	}
 
 	if h.cluster != nil && h.cluster.Ring != nil {
@@ -336,6 +344,83 @@ func (h *Handler) handleInternalGet(w http.ResponseWriter, r *http.Request) {
 		NodeID:    entry.Version.NodeID,
 		Tombstone: entry.Tombstone,
 	})
+}
+
+func (h *Handler) handleInternalMerkleTree(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		h.methodNotAllowed(w, "GET")
+		return
+	}
+	entries := h.scopedMerkleEntries(r.URL.Query().Get("peer"))
+	tree, err := merkle.BuildTree(merkle.DefaultBuckets, entries)
+	if err != nil {
+		h.storeError(w, "internal merkle tree", "", err)
+		return
+	}
+	rawNodes := tree.Nodes()
+	encoded := make([][]byte, len(rawNodes))
+	for i := range rawNodes {
+		b := make([]byte, 32)
+		copy(b, rawNodes[i][:])
+		encoded[i] = b
+	}
+	writeJSON(w, http.StatusOK, MerkleTreeResponse{
+		Buckets: tree.Buckets(),
+		Nodes:   encoded,
+	})
+}
+
+func (h *Handler) handleInternalMerkleBucket(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		h.methodNotAllowed(w, "GET")
+		return
+	}
+	bucket, err := strconv.Atoi(r.PathValue("bucket"))
+	if err != nil || bucket < 0 || bucket >= merkle.DefaultBuckets {
+		h.badRequest(w, "invalid bucket index")
+		return
+	}
+	entries := h.scopedMerkleEntries(r.URL.Query().Get("peer"))
+	bucketMap := merkle.BucketEntries(entries, merkle.DefaultBuckets, bucket)
+	keys := make([]string, 0, len(bucketMap))
+	for k := range bucketMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	items := make([]MerkleBucketEntry, 0, len(keys))
+	for _, k := range keys {
+		e := bucketMap[k]
+		items = append(items, MerkleBucketEntry{
+			Key:       k,
+			Value:     []byte(e.Value),
+			Timestamp: e.Version.Timestamp,
+			NodeID:    e.Version.NodeID,
+			Tombstone: e.Tombstone,
+		})
+	}
+	writeJSON(w, http.StatusOK, MerkleBucketResponse{
+		Bucket:  bucket,
+		Entries: items,
+	})
+}
+
+func (h *Handler) scopedMerkleEntries(peerID string) map[string]store.Entry {
+	all := h.versionedStore.SnapshotEntries()
+	if peerID == "" || h.cluster == nil || h.cluster.Ring == nil {
+		return all
+	}
+	filter := SharedKeyFilter(h.cluster.Ring, h.cluster.N, h.cluster.NodeID, peerID)
+	if filter == nil {
+		return all
+	}
+	scoped := make(map[string]store.Entry)
+	for k, v := range all {
+		if filter(k) {
+			scoped[k] = v
+		}
+	}
+	return scoped
 }
 
 func (h *Handler) handleRing(w http.ResponseWriter, r *http.Request) {

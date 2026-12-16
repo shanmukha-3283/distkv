@@ -15,6 +15,7 @@ import (
 
 	"distkv/internal/api"
 	"distkv/internal/failure"
+	"distkv/internal/merkle"
 	"distkv/internal/replication"
 	"distkv/internal/ring"
 	"distkv/internal/store"
@@ -295,5 +296,69 @@ func TestClusterHandlerRingAndQuorumRouting(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("PUT without quorum status = %d, want 503", resp.StatusCode)
+	}
+}
+
+func TestInternalMerkleSyncOverHTTP(t *testing.T) {
+	r, err := ring.New(50, "n1", "n2")
+	if err != nil {
+		t.Fatalf("ring.New() error = %v", err)
+	}
+	st1 := store.New()
+	st2 := store.New()
+
+	_, _ = st1.PutVersioned("k1", store.Entry{Value: "new", Version: store.Version{Timestamp: 200, NodeID: "n1"}})
+	_, _ = st2.PutVersioned("k1", store.Entry{Value: "old", Version: store.Version{Timestamp: 100, NodeID: "n2"}})
+	_, _ = st2.PutVersioned("k2", store.Entry{Value: "only-n2", Version: store.Version{Timestamp: 150, NodeID: "n2"}})
+
+	srv2 := httptest.NewServer(api.NewWithOptions(st2, api.Options{
+		Logger:         log.New(io.Discard, "", 0),
+		VersionedStore: st2,
+		Cluster: &api.ClusterInfo{
+			NodeID: "n2",
+			N:      2,
+			W:      1,
+			R:      1,
+			Ring:   r,
+			Peers:  map[string]string{"n1": "http://127.0.0.1:0", "n2": "http://127.0.0.1:0"},
+		},
+	}))
+	defer srv2.Close()
+
+	// Invalid bucket index -> 400; wrong method -> 405.
+	resp, err := srv2.Client().Get(srv2.URL + "/internal/merkle/bucket/999")
+	if err != nil {
+		t.Fatalf("GET invalid bucket error = %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("GET invalid bucket status = %d, want 400", resp.StatusCode)
+	}
+	postReq, _ := http.NewRequest(http.MethodPost, srv2.URL+"/internal/merkle", nil)
+	resp, err = srv2.Client().Do(postReq)
+	if err != nil {
+		t.Fatalf("POST /internal/merkle error = %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /internal/merkle status = %d, want 405", resp.StatusCode)
+	}
+
+	client, err := api.NewPeerMerkleClient("n1", srv2.URL, srv2.Client())
+	if err != nil {
+		t.Fatalf("NewPeerMerkleClient() error = %v", err)
+	}
+	stats, err := merkle.SyncPeer(context.Background(), st1, api.SharedKeyFilter(r, 2, "n1", "n2"), merkle.DefaultBuckets, client)
+	if err != nil {
+		t.Fatalf("SyncPeer() error = %v", err)
+	}
+	if stats.PulledKeys != 1 || stats.PushedKeys != 1 {
+		t.Fatalf("SyncPeer() stats = %+v, want PulledKeys=1 PushedKeys=1", stats)
+	}
+	if got, ok := st1.GetVersioned("k2"); !ok || got.Value != "only-n2" {
+		t.Fatalf("st1[k2] = (%+v, %v), want only-n2", got, ok)
+	}
+	if got, ok := st2.GetVersioned("k1"); !ok || got.Value != "new" {
+		t.Fatalf("st2[k1] = (%+v, %v), want new", got, ok)
 	}
 }

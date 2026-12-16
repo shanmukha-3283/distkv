@@ -1,14 +1,14 @@
 # distkv design
 
-> **Status: M8 benchmarks + design complete.** All core milestones (`M0`–`M8`)
-> are implemented and tested: durable WAL/snapshot store with `LOCK` guard
-> (`internal/store`, `internal/wal`), consistent hash ring (`internal/ring`),
-> heartbeat failure detector (`internal/failure`), quorum coordinator with read
-> repair and hinted handoff (`internal/replication`), HTTP+JSON API & peer client
+> **Status: M9 complete (Merkle-tree anti-entropy).** All milestones
+> (`M0`–`M9`) are implemented and verified: durable WAL/snapshot store with
+> `LOCK` guard (`internal/store`, `internal/wal`), consistent hash ring
+> (`internal/ring`), heartbeat failure detector (`internal/failure`), quorum
+> coordinator with read repair and hinted handoff (`internal/replication`),
+> Merkle-tree anti-entropy (`internal/merkle`), HTTP+JSON API & peer client
 > (`internal/api`), cluster CLI (`cmd/distkv`), Docker Compose + chaos script
 > (`deploy/docker-compose.yml`, `scripts/chaos.sh`), and load generator
-> (`cmd/bench`) with measured results in [RESULTS.md](RESULTS.md). Stretch goals
-> (`M9`) remain optional in [PLAN.md](PLAN.md).
+> (`cmd/bench`) with measured results in [RESULTS.md](RESULTS.md).
 
 ## Goal
 
@@ -443,24 +443,44 @@ convergence. Actual measured runs are recorded in [RESULTS.md](RESULTS.md).
 - **In-memory hint loss on coordinator crash:** Hinted handoff queues missed
   writes in coordinator memory rather than on disk. If the coordinator crashes
   while holding un-replayed hints, those hints are lost; convergence then
-  depends on read repair when those keys are read again.
+  depends on read repair or periodic Merkle-tree anti-entropy (`M9`).
 - **Static membership:** Ring membership is fixed by `--peers` at startup, so
   permanently replacing a dead machine requires updating configuration and
   restarting nodes.
 
 ### What to Do Next
 
-- **Merkle-tree anti-entropy:** Exchange per-range hash trees in the background
-  so replicas converge even on cold keys that are never read after a lost hint.
 - **Vector clocks (or Dotted Version Vectors):** Track causal history across
   coordinators so concurrent conflicting writes are preserved as siblings
   instead of silently dropped by wall-clock LWW.
 - **gRPC + binary framing:** Replace HTTP+JSON+base64 internal replica calls to
   remove the ~33% base64 payload overhead and support streaming snapshot/Merkle
   transfers.
-- **On-disk hint log & tombstone GC:** Persist hints to disk across restarts
-  and expire old tombstones once all replicas have converged past a safe cluster
-  watermark.
+- **Dynamic membership (gossip) & on-disk hint log / tombstone GC:** Add SWIM
+  membership discovery, persist hints to disk across restarts, and expire old
+  tombstones once all replicas have converged past a safe cluster watermark.
+
+## Implemented in M9: Merkle-tree anti-entropy
+
+`internal/merkle` adds periodic background anti-entropy synchronization so
+replicas converge even on cold keys that are never read after a lost hint or
+silent partition.
+
+- **Fixed-bucket Merkle tree (`Tree`):** Keys are hashed with SHA-256 modulo
+  `DefaultBuckets` (`64`). Each leaf hashes the sorted `(key, value, ts, node,
+  tombstone)` tuples in its bucket; internal nodes hash child pairs in a
+  heap-indexed binary tree.
+- **Scoped tree comparison (`SharedKeyFilter`):** When syncing with a peer, each
+  side hashes only keys whose `N`-replica preference list on `ring.Ring`
+  includes both nodes, preventing unrelated keys from being pushed in `N <
+  cluster size` topologies (such as a 5-node cluster with `N=3`).
+- **Bidirectional bucket sync (`SyncPeer`):** If the Merkle roots match
+  (`GET /internal/merkle?peer=<id>`), sync returns immediately with zero key
+  transfers. Otherwise, `Diff` walks only differing subtrees, fetches only
+  differing leaf buckets (`GET /internal/merkle/bucket/{b}?peer=<id>`), pulls
+  newer/missing remote entries locally via `PutVersioned`, and pushes
+  newer/missing local entries to the peer via `PUT /internal/kv/{key}`.
+  `cmd/distkv` runs `SyncPeer` periodically against `Alive` peers.
 
 ## Target architecture
 
@@ -520,13 +540,14 @@ last-write-wins (see [CAP and Consistency Trade-offs](#cap-and-consistency-trade
 
 | Component | Responsibility | Milestone |
 | --- | --- | --- |
-| `internal/store` | Mutex-safe in-memory map (M1), WAL-backed durability, snapshots, compaction (M2), versioned LWW entries/tombstones (M5), and directory lock (M7). | M1, M2, M5, M7 |
+| `internal/store` | Mutex-safe in-memory map (M1), WAL-backed durability, snapshots, compaction (M2), versioned LWW entries/tombstones (M5), directory lock (M7), and `SnapshotEntries` (M9). | M1, M2, M5, M7, M9 |
 | `internal/wal` | Append-only log, fsync policy, CRC-checked replay and tail repair. | M2 |
-| `internal/api` | `/kv/{key}`, `/health`, `/metrics`, `/ring`, `/internal/kv/{key}`, and HTTP peer client/prober. | M3, M7 |
+| `internal/api` | `/kv/{key}`, `/health`, `/metrics`, `/ring`, `/internal/kv/{key}`, `/internal/merkle`, and HTTP peer clients. | M3, M7, M9 |
 | `internal/ring` | Consistent hash ring with virtual nodes. | M4 |
 | `internal/replication` | Quorum coordinator, read repair, and hinted handoff. | M5, M6 |
 | `internal/failure` | Heartbeat-based `Alive`/`Suspect`/`Down` failure detector. | M6 |
-| `cmd/distkv` | Single-node and cluster node binary (`--id`, `--peers`, `--n`, `--w`, `--r`). | M0, M2, M3, M7 |
+| `internal/merkle` | Fixed-bucket SHA-256 Merkle tree and bidirectional anti-entropy sync. | M9 |
+| `cmd/distkv` | Single-node and cluster node binary (`--id`, `--peers`, `--n`, `--w`, `--r`). | M0, M2, M3, M7, M9 |
 | `cmd/bench` | Latency percentiles and throughput measurements. | M8 |
 
 ## Guiding choices

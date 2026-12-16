@@ -403,3 +403,100 @@ func assertInternalReplica(t *testing.T, client *http.Client, baseURL, key, want
 		t.Fatalf("replica %s[%q] = (value=%q, tomb=%v), want (%q, false)", baseURL, key, string(out.Value), out.Tombstone, wantVal)
 	}
 }
+
+func TestClusterAntiEntropyConvergesColdKey(t *testing.T) {
+	origInterval := defaultAntiEntropyInterval
+	defaultAntiEntropyInterval = 30 * time.Millisecond
+	t.Cleanup(func() { defaultAntiEntropyInterval = origInterval })
+
+	addrs := make([]string, 3)
+	listeners := make([]net.Listener, 3)
+	for i := 0; i < 3; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen() error = %v", err)
+		}
+		listeners[i] = ln
+		addrs[i] = ln.Addr().String()
+	}
+	peerList := fmt.Sprintf("n1=http://%s,n2=http://%s,n3=http://%s", addrs[0], addrs[1], addrs[2])
+
+	cancels := make([]context.CancelFunc, 3)
+	dones := make([]<-chan int, 3)
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		cancels[i] = cancel
+		done := make(chan int, 1)
+		dones[i] = done
+		ready := make(chan struct{})
+		ln := listeners[i]
+		args := []string{
+			"--id", fmt.Sprintf("n%d", i+1),
+			"--addr", addrs[i],
+			"--peers", peerList,
+			"--data-dir", t.TempDir(),
+			"--fsync", "never",
+			"--n", "3", "--w", "2", "--r", "2",
+		}
+		var out, errOut bytes.Buffer
+		go func() {
+			done <- runWith(ctx, args, &out, &errOut, func(string, string) (net.Listener, error) {
+				close(ready)
+				return ln, nil
+			})
+		}()
+		<-ready
+	}
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	for i := 0; i < 3; i++ {
+		waitHealthy(t, client, "http://"+addrs[i])
+	}
+
+	// Plant a cold key directly on n1 only (simulating a lost hint with no client
+	// GETs to trigger read repair). Anti-entropy must push it to n2 and n3.
+	payload, _ := json.Marshal(api.ReplicaPutRequest{
+		Value:     []byte("recovered-via-merkle"),
+		Timestamp: time.Now().UnixNano(),
+		NodeID:    "n1",
+	})
+	req, _ := http.NewRequest(http.MethodPut, "http://"+addrs[0]+"/internal/kv/cold-key", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("PUT /internal/kv/cold-key error = %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /internal/kv/cold-key status = %d, want 200", resp.StatusCode)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		ok2 := checkInternalKV(client, "http://"+addrs[1], "cold-key", "recovered-via-merkle")
+		ok3 := checkInternalKV(client, "http://"+addrs[2], "cold-key", "recovered-via-merkle")
+		if ok2 && ok3 {
+			for i := 0; i < 3; i++ {
+				cancels[i]()
+				if code := waitRun(t, dones[i]); code != 0 {
+					t.Fatalf("node n%d shutdown exit = %d", i+1, code)
+				}
+			}
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("Merkle anti-entropy did not converge cold-key onto n2 and n3")
+}
+
+func checkInternalKV(client *http.Client, baseURL, key, want string) bool {
+	resp, err := client.Get(baseURL + "/internal/kv/" + key)
+	if err != nil {
+		return false
+	}
+	var out api.ReplicaGetResponse
+	err = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	return err == nil && resp.StatusCode == http.StatusOK && out.Found && !out.Tombstone && string(out.Value) == want
+}
