@@ -1,13 +1,14 @@
 # distkv design
 
-> **Status: M7 cluster in Docker.** `internal/store` implements a mutex-safe
-> map with versioned entries, tombstones, WAL/snapshot durability, and a
-> `LOCK`-file directory guard; `internal/wal` provides the log; `internal/ring`
-> maps keys to ordered replica lists; `internal/failure` tracks peer health via
-> heartbeats; `internal/replication` provides quorum coordination, read repair,
-> and hinted handoff; and `internal/api` + `cmd/distkv` + `deploy/docker-compose.yml`
-> run a 3-node replicated HTTP+JSON cluster. Benchmarks and final CAP/partition
-> analysis remain M8 in [PLAN.md](PLAN.md).
+> **Status: M8 benchmarks + design complete.** All core milestones (`M0`–`M8`)
+> are implemented and tested: durable WAL/snapshot store with `LOCK` guard
+> (`internal/store`, `internal/wal`), consistent hash ring (`internal/ring`),
+> heartbeat failure detector (`internal/failure`), quorum coordinator with read
+> repair and hinted handoff (`internal/replication`), HTTP+JSON API & peer client
+> (`internal/api`), cluster CLI (`cmd/distkv`), Docker Compose + chaos script
+> (`deploy/docker-compose.yml`, `scripts/chaos.sh`), and load generator
+> (`cmd/bench`) with measured results in [RESULTS.md](RESULTS.md). Stretch goals
+> (`M9`) remain optional in [PLAN.md](PLAN.md).
 
 ## Goal
 
@@ -405,6 +406,62 @@ node, kills `node3` mid-load, verifies zero acknowledged-write loss while
 in-process multi-node Go integration test (`TestClusterZeroAcknowledgedWriteLossOnNodeKill`)
 verifies the same property deterministically under `-race`.
 
+## Implemented in M8: benchmarks, CAP trade-offs, and next steps
+
+`cmd/bench` drives concurrent mixed `PUT`/`GET` HTTP workloads against either an
+external cluster (`--urls`) or locally spawned `distkv` node processes
+(`--nodes 1|3|5`), reporting throughput (`ops/sec`) and nearest-rank `p50`,
+`p95`, and `p99` latencies overall and broken down by `PUT` and `GET`. With
+`--measure-recovery`, it also kills a replica mid-stream, writes while it is
+down, restarts it, and measures elapsed wall-clock time to full replica
+convergence. Actual measured runs are recorded in [RESULTS.md](RESULTS.md).
+
+### CAP and Consistency Trade-offs
+
+- **Tunable quorum on a static preference list:** With defaults `N=3, W=2, R=2`,
+  `W + R > N` ensures every read quorum overlaps every write quorum when there
+  are no partitions, giving read-your-writes. Choosing `W=1, R=1` trades away
+  that overlap for lower write latency and higher availability during multi-node
+  failures.
+- **Strict quorum over sloppy quorum:** `distkv` requires `W` acknowledgements
+  from the key's `N` preference-list replicas rather than counting a hinted
+  fallback node toward `W`. Under a single-node crash (`N=3, W=2`), all
+  acknowledged writes survive on at least one remaining preference replica; the
+  cost is rejecting writes (`503`) if two of the three replicas fail.
+
+### What Breaks Under a Network Partition
+
+- **Minority side availability:** A node isolated from a quorum (`< W` or `< R`
+  reachable preference replicas) returns `503 Service Unavailable` (`ErrUnavailable`)
+  for both reads and writes until connectivity heals.
+- **Silent overwrites and clock-skew rejections (LWW):** Concurrent writes to the
+  same key from different partitions or coordinators are ordered solely by
+  `(Timestamp, NodeID)`. When the partition heals, the lower-version write is
+  silently discarded. If one coordinator's wall clock lags behind another's,
+  its writes can be rejected by replicas as stale (`503`) until its clock
+  advances past the stored version.
+- **In-memory hint loss on coordinator crash:** Hinted handoff queues missed
+  writes in coordinator memory rather than on disk. If the coordinator crashes
+  while holding un-replayed hints, those hints are lost; convergence then
+  depends on read repair when those keys are read again.
+- **Static membership:** Ring membership is fixed by `--peers` at startup, so
+  permanently replacing a dead machine requires updating configuration and
+  restarting nodes.
+
+### What to Do Next
+
+- **Merkle-tree anti-entropy:** Exchange per-range hash trees in the background
+  so replicas converge even on cold keys that are never read after a lost hint.
+- **Vector clocks (or Dotted Version Vectors):** Track causal history across
+  coordinators so concurrent conflicting writes are preserved as siblings
+  instead of silently dropped by wall-clock LWW.
+- **gRPC + binary framing:** Replace HTTP+JSON+base64 internal replica calls to
+  remove the ~33% base64 payload overhead and support streaming snapshot/Merkle
+  transfers.
+- **On-disk hint log & tombstone GC:** Persist hints to disk across restarts
+  and expire old tombstones once all replicas have converged past a safe cluster
+  watermark.
+
 ## Target architecture
 
 ```text
@@ -454,9 +511,10 @@ stale read response --> read repair -------> update lagging replicas
   to its WAL. A torn or corrupt tail is detected on replay and discarded.
 
 With `R + W > N`, reads and writes overlap in at least one replica, which gives
-read-your-writes when there are no partitions. Under a partition the store
-favours availability and later convergence, so reads may be stale; this
-trade-off and its limits will be expanded in M8.
+read-your-writes when there are no partitions. Under a partition, strict quorum
+rejects minority-side requests (`503`) while majority-side writes converge via
+hinted handoff and read repair; concurrent writes across partitions resolve via
+last-write-wins (see [CAP and Consistency Trade-offs](#cap-and-consistency-trade-offs)).
 
 ## Component responsibilities
 

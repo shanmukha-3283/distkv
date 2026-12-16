@@ -4,14 +4,16 @@ Target: a Dynamo-style distributed, fault-tolerant key-value store written in
 Go. Planned features are consistent hashing, replication with quorum reads and
 writes, a write-ahead log, failure detection, and repair.
 
-> **Status: M7 cluster in Docker.** `internal/store` provides a mutex-safe
-> store with versioned LWW entries, tombstones, WAL/snapshot durability
-> (`internal/wal`), and directory locking; `internal/ring` maps keys to ordered
-> replica lists; `internal/failure` detects `Alive`/`Suspect`/`Down` peers via
-> heartbeats; `internal/replication` provides quorum coordination with read
-> repair and hinted handoff; and `internal/api` + `cmd/distkv` +
-> `deploy/docker-compose.yml` run a 3-node HTTP+JSON cluster. Benchmarks
-> (`cmd/bench`) remain planned in [docs/PLAN.md](docs/PLAN.md).
+> **Status: M8 benchmarks + docs complete.** `internal/store` provides a
+> mutex-safe store with versioned LWW entries, tombstones, WAL/snapshot
+> durability (`internal/wal`), and directory locking; `internal/ring` maps keys
+> to ordered replica lists; `internal/failure` detects `Alive`/`Suspect`/`Down`
+> peers via heartbeats; `internal/replication` provides quorum coordination with
+> read repair and hinted handoff; `internal/api` + `cmd/distkv` +
+> `deploy/docker-compose.yml` run a 3-node HTTP+JSON cluster; and `cmd/bench`
+> measures throughput, p50/p95/p99 latencies, and recovery time (recorded in
+> [docs/RESULTS.md](docs/RESULTS.md)). See [docs/PLAN.md](docs/PLAN.md) for
+> stretch items (`M9`).
 
 ## Requirements
 
@@ -22,11 +24,11 @@ writes, a write-ahead log, failure detection, and repair.
 
 | Command | What it does |
 | --- | --- |
-| `make build` | Builds the node binary at `build/distkv`. |
+| `make build` | Builds `build/distkv` and `build/bench`. |
 | `make test` | Runs all tests with the race detector. |
 | `make lint` | Fails if `gofmt -l .` reports files, then runs `go vet ./...`. |
 | `make run` | Serves HTTP on `127.0.0.1:8080` with storage under `data/`. |
-| `make bench` | Placeholder benchmark target; replaced when `cmd/bench` arrives in M8. |
+| `make bench` | Builds binaries and runs a 3-node `cmd/bench` throughput/latency + recovery run. |
 
 The node binary runs in single-node mode by default, accepting `--addr`
 (default `127.0.0.1:8080`), `--data-dir` (default `data`), `--fsync` (`always`,
@@ -57,12 +59,12 @@ Note that `gofmt -l .` exits successfully even when it lists unformatted files;
 ## Layout
 
 Implemented: `internal/store`, `internal/wal`, `internal/api`, `internal/ring`,
-`internal/failure`, `internal/replication`, `cmd/distkv`, `Dockerfile`,
-`deploy/docker-compose.yml`, and `scripts/chaos.sh`. Planned: `cmd/bench` (M8).
+`internal/failure`, `internal/replication`, `cmd/distkv`, `cmd/bench`,
+`Dockerfile`, `deploy/docker-compose.yml`, and `scripts/chaos.sh`.
 
 ```text
 cmd/distkv/             single-node and replicated cluster entrypoint
-cmd/bench/              load generator (planned M8)
+cmd/bench/              HTTP load generator (throughput, p50/p95/p99, recovery)
 internal/store/         in-memory map, versioned entries, snapshots, WAL, dir lock
 internal/wal/           append-only log with CRC and replay
 internal/ring/          consistent hash ring with virtual nodes

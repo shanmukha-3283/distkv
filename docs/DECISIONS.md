@@ -444,3 +444,30 @@ One entry per milestone: what changed, why, trade-offs considered.
     systems (`!unix` platforms fall back to a no-op), preventing two `distkv`
     processes from corrupting the same WAL directory.
 
+## M8 - Benchmarks and design documentation (2026-12-17)
+
+- **What:** Added `cmd/bench` (HTTP load generator measuring throughput and
+  min/mean/p50/p95/p99/max latencies across all, `PUT`, and `GET` requests,
+  supporting both external `--urls` clusters and locally spawned `--nodes`
+  clusters plus `--measure-recovery` node-kill convergence timing) with unit and
+  `httptest` tests in `cmd/bench/main_test.go`. Updated `Makefile` (`build`
+  compiles both `distkv` and `bench`, `bench` runs `build/bench`), measured
+  1/3/5-node throughput, latencies, 3-node recovery time, and `-race` test
+  counts in `docs/RESULTS.md`, and completed `docs/DESIGN.md` with CAP
+  trade-offs, partition failure modes, and next steps.
+- **Why:** Provide repeatable, honest latency/throughput and recovery
+  measurements using real `distkv` processes, and document the system's
+  consistency, partition behaviour, and future architecture clearly.
+- **Trade-offs:**
+  - `cmd/bench` uses standard-library `net/http` with a sized connection pool
+    (`MaxIdleConnsPerHost: concurrency + 8`) and spawns `build/distkv`
+    subprocesses in `--nodes` mode rather than embedding in-process servers.
+    Using real OS processes avoids shared Go runtime locks/allocators skewing
+    results, at the cost of requiring `make build` before `--nodes` runs.
+  - Nearest-rank percentiles (`ceil(p * N) - 1`) over exact recorded durations
+    require no histogram bucket tuning and are simple to explain, while holding
+    one `time.Duration` slice per request in memory during the run.
+  - Benchmark numbers in `docs/RESULTS.md` are recorded on loopback TCP on one
+    host, so they capture serialization, WAL fsync, and HTTP fan-out overhead
+    without real cross-host network RTT.
+
