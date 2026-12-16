@@ -177,9 +177,10 @@ func TestReadRepairConvergesStaleAndMissingReplicas(t *testing.T) {
 	t.Run("disabled read repair leaves stale replica unchanged", func(t *testing.T) {
 		c, fakes := newTestCoordinatorWithOptions(t, Config{N: 3, W: 2, R: 2, Timeout: time.Second}, Options{DisableReadRepair: true}, "a", "b", "c")
 		stale := store.Entry{Value: "v1", Version: store.Version{Timestamp: 100, NodeID: "local"}}
-		fakes["a"].plant("key", store.Entry{Value: "v2", Version: store.Version{Timestamp: 200, NodeID: "local"}})
+		newest := store.Entry{Value: "v2", Version: store.Version{Timestamp: 200, NodeID: "local"}}
+		fakes["a"].plant("key", newest)
 		fakes["b"].plant("key", stale)
-		fakes["c"].plant("key", stale)
+		fakes["c"].plant("key", newest)
 
 		val, ok, err := c.Get(context.Background(), "key")
 		if err != nil || !ok || val != "v2" {

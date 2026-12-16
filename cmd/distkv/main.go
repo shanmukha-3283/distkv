@@ -167,12 +167,13 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, liste
 	apiOpts := api.Options{MaxValueBytes: *maxValueBytes}
 	var (
 		coord        *replication.Coordinator
+		peerClient   *http.Client
 		detectorStop context.CancelFunc
 		detectorDone chan struct{}
 	)
 	if clusterMode {
 		var clusterCancel context.CancelFunc
-		coord, detectorDone, clusterCancel, err = setupCluster(s, *nodeID, *nReplicas, *wQuorum, *rQuorum, peers, &apiOpts)
+		coord, peerClient, detectorDone, clusterCancel, err = setupCluster(s, *nodeID, *nReplicas, *wQuorum, *rQuorum, peers, &apiOpts)
 		if err != nil {
 			fmt.Fprintln(stderr, "distkv:", err)
 			if closeErr := ln.Close(); closeErr != nil {
@@ -208,6 +209,19 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, liste
 			runErr = errors.Join(runErr, fmt.Errorf("close server: %w", closeErr))
 		}
 	case <-ctx.Done():
+		if detectorStop != nil {
+			detectorStop()
+		}
+		if detectorDone != nil {
+			if waitErr := waitChanWithTimeout(detectorDone, shutdownTimeout); waitErr != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("stop failure detector: %w", waitErr))
+			}
+			detectorDone = nil
+		}
+		if peerClient != nil {
+			peerClient.CloseIdleConnections()
+		}
+		srv.SetKeepAlivesEnabled(false)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		err := srv.Shutdown(shutdownCtx)
 		cancel()
@@ -251,7 +265,7 @@ func setupCluster(
 	n, w, r int,
 	peers map[string]string,
 	apiOpts *api.Options,
-) (*replication.Coordinator, chan struct{}, context.CancelFunc, error) {
+) (*replication.Coordinator, *http.Client, chan struct{}, context.CancelFunc, error) {
 	nodeIDs := make([]string, 0, len(peers))
 	for id := range peers {
 		nodeIDs = append(nodeIDs, id)
@@ -260,7 +274,7 @@ func setupCluster(
 
 	hashRing, err := ring.New(ring.DefaultVnodes, nodeIDs...)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("build ring: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("build ring: %w", err)
 	}
 
 	peerClient := &http.Client{
@@ -280,18 +294,18 @@ func setupCluster(
 		if id == nodeID {
 			localRep, err := api.NewLocalReplica(s)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			replicas[id] = localRep
 			continue
 		}
 		rep, err := api.NewPeerReplica(peers[id], peerClient)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		mc, err := api.NewPeerMerkleClient(nodeID, peers[id], peerClient)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		replicas[id] = rep
 		merklePeers[id] = mc
@@ -308,11 +322,11 @@ func setupCluster(
 	if len(remoteIDs) > 0 {
 		prober, err := api.NewPeerProber(remotePeers, peerClient)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		detector, err = failure.New(defaultDetectorConfig, prober, remoteIDs...)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("create failure detector: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("create failure detector: %w", err)
 		}
 		clusterCtx, clusterStop = context.WithCancel(context.Background())
 		var bgWG sync.WaitGroup
@@ -352,7 +366,7 @@ func setupCluster(
 		if detectorDone != nil {
 			<-detectorDone
 		}
-		return nil, nil, nil, fmt.Errorf("create coordinator: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("create coordinator: %w", err)
 	}
 
 	apiOpts.Coordinator = coord
@@ -366,7 +380,7 @@ func setupCluster(
 		Peers:    peers,
 		Detector: detector,
 	}
-	return coord, detectorDone, clusterStop, nil
+	return coord, peerClient, detectorDone, clusterStop, nil
 }
 
 func runAntiEntropy(

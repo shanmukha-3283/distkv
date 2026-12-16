@@ -276,6 +276,7 @@ func TestClusterZeroAcknowledgedWriteLossOnNodeKill(t *testing.T) {
 	}
 
 	// Clean shutdown of all 3 nodes.
+	client.CloseIdleConnections()
 	cancel1()
 	cancel2()
 	cancel3()
