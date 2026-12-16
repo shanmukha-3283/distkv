@@ -17,6 +17,23 @@ var (
 	ErrClosed = errors.New("store: closed")
 	// ErrNotDurable is returned by Compact on an in-memory-only store.
 	ErrNotDurable = errors.New("store: not backed by a WAL")
+	// ErrMixedOperations is returned when raw Put/Delete and versioned
+	// mutations are used on the same store. A single-node store uses raw
+	// operations; a replication replica uses versioned operations. Mixing them
+	// would erase or ignore version metadata and break conflict resolution.
+	ErrMixedOperations = errors.New("store: cannot mix raw and versioned writes")
+	// ErrInvalidVersion is returned when a versioned mutation uses the zero
+	// Version. The zero version is reserved for legacy unversioned entries and
+	// cannot be distinguished from them after a reopen.
+	ErrInvalidVersion = errors.New("store: versioned write requires a non-zero version")
+)
+
+type writeMode uint8
+
+const (
+	writeModeUnset writeMode = iota
+	writeModeRaw
+	writeModeVersioned
 )
 
 // Options configures a durable store opened with Open.
@@ -42,20 +59,28 @@ type ReplayResult struct {
 // A store created with New (or the zero value) lives only in memory. A store
 // opened with Open owns a WAL and snapshot in its data directory. Keys and
 // values are opaque strings; empty keys and values are allowed.
+//
+// Internally every key holds a versioned Entry. The original Put, Get, and
+// Delete methods are unversioned single-node helpers; PutVersioned,
+// DeleteVersioned, and GetVersioned expose timestamps and tombstones for
+// replication. A store accepts either raw mutations or versioned mutations,
+// not both; the first mutation selects the mode and later calls from the other
+// mode return ErrMixedOperations. Reads are always allowed.
 type Store struct {
 	writeMu  sync.Mutex   // serializes writers and orders WAL append before map mutation
 	mu       sync.RWMutex // guards data only
-	data     map[string]string
+	data     map[string]Entry
 	dir      string
 	wal      *wal.Log
 	replay   ReplayResult // immutable after Open
+	mode     writeMode    // guarded by writeMu
 	closed   bool         // guarded by writeMu
 	closeErr error        // guarded by writeMu
 }
 
 // New returns an empty in-memory Store.
 func New() *Store {
-	return &Store{data: make(map[string]string)}
+	return &Store{data: make(map[string]Entry)}
 }
 
 // Open opens the durable store in dir, creating the directory if needed. It
@@ -93,10 +118,19 @@ func Open(dir string, opts Options) (*Store, error) {
 		}
 	}
 
+	mode := writeModeUnset
+	for _, entry := range data {
+		if entry.Tombstone || entry.Version != (Version{}) {
+			mode = writeModeVersioned
+			break
+		}
+	}
+
 	return &Store{
 		data: data,
 		dir:  dir,
 		wal:  log,
+		mode: mode,
 		replay: ReplayResult{
 			SnapshotBytes:     snapshotBytes,
 			WALRecords:        len(result.Records),
@@ -116,15 +150,19 @@ func (s *Store) ReplayResult() ReplayResult {
 	return s.replay
 }
 
-// Put stores value under key, replacing any existing value. For a durable
-// store the WAL record is appended (and fsynced under SyncAlways) before the
-// in-memory map changes. If the WAL fails, the map is left unchanged.
+// Put stores value under key, replacing any existing entry unconditionally.
+// For a durable store the WAL record is appended (and fsynced under SyncAlways)
+// before the in-memory map changes. If the WAL fails, the map is left
+// unchanged.
 func (s *Store) Put(key, value string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	if s.closed {
 		return ErrClosed
+	}
+	if err := s.checkWriteMode(writeModeRaw); err != nil {
+		return err
 	}
 	if s.wal != nil {
 		payload, err := encodeLogOp(logOpPut, key, value)
@@ -138,25 +176,31 @@ func (s *Store) Put(key, value string) error {
 
 	s.mu.Lock()
 	if s.data == nil {
-		s.data = make(map[string]string)
+		s.data = make(map[string]Entry)
 	}
-	s.data[key] = value
+	s.data[key] = Entry{Value: value}
 	s.mu.Unlock()
+	s.mode = writeModeRaw
 	return nil
 }
 
-// Get returns the value stored under key and whether it exists.
+// Get returns the live value stored under key and whether it exists. A
+// tombstone is reported as missing.
 func (s *Store) Get(key string) (value string, ok bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	value, ok = s.data[key]
-	return value, ok
+	entry, ok := s.data[key]
+	if !ok || entry.Tombstone {
+		return "", false
+	}
+	return entry.Value, true
 }
 
-// Delete removes key and reports whether it was present. Deleting a missing
-// key is an idempotent no-op that returns (false, nil). Deleting an existing
-// key in a durable store appends the WAL record before changing the map.
+// Delete removes key and reports whether a live value was present. Deleting a
+// missing or already-tombstoned key is an idempotent no-op that returns
+// (false, nil). Deleting an existing key in a durable store appends the WAL
+// record before changing the map.
 func (s *Store) Delete(key string) (existed bool, err error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -164,9 +208,13 @@ func (s *Store) Delete(key string) (existed bool, err error) {
 	if s.closed {
 		return false, ErrClosed
 	}
+	if err := s.checkWriteMode(writeModeRaw); err != nil {
+		return false, err
+	}
 
 	s.mu.RLock()
-	_, existed = s.data[key]
+	entry, ok := s.data[key]
+	existed = ok && !entry.Tombstone
 	s.mu.RUnlock()
 	if !existed {
 		return false, nil
@@ -185,7 +233,17 @@ func (s *Store) Delete(key string) (existed bool, err error) {
 	s.mu.Lock()
 	delete(s.data, key)
 	s.mu.Unlock()
+	s.mode = writeModeRaw
 	return true, nil
+}
+
+// checkWriteMode rejects a mutation from the other write mode. Callers hold
+// writeMu.
+func (s *Store) checkWriteMode(mode writeMode) error {
+	if s.mode != writeModeUnset && s.mode != mode {
+		return ErrMixedOperations
+	}
+	return nil
 }
 
 // Compact writes a snapshot of the current state and then truncates the WAL.
@@ -203,9 +261,9 @@ func (s *Store) Compact() error {
 	}
 
 	s.mu.RLock()
-	data := make(map[string]string, len(s.data))
-	for key, value := range s.data {
-		data[key] = value
+	data := make(map[string]Entry, len(s.data))
+	for key, entry := range s.data {
+		data[key] = entry
 	}
 	s.mu.RUnlock()
 

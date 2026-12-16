@@ -1,11 +1,14 @@
 # distkv design
 
-> **Status: M4 consistent hashing ring.** `internal/store` implements a
-> mutex-safe map with optional WAL/snapshot durability, `internal/wal` provides
-> the log, `internal/api` plus `cmd/distkv` serve the single-node HTTP API, and
-> `internal/ring` maps keys to ordered replica lists. The distributed
-> architecture and request flow below remain the target design for later
-> milestones in [PLAN.md](PLAN.md).
+> **Status: M6 failure detection + repair.** `internal/store` implements a
+> mutex-safe map with versioned entries, tombstones, and optional WAL/snapshot
+> durability, `internal/wal` provides the log, `internal/api` plus
+> `cmd/distkv` serve the single-node HTTP API, `internal/ring` maps keys to
+> ordered replica lists, `internal/failure` tracks peer health (`Alive`,
+> `Suspect`, `Down`) via heartbeats, and `internal/replication` provides the
+> quorum coordinator with read repair and hinted handoff over in-process
+> replicas. HTTP peer transport and the Docker cluster remain later milestones
+> in [PLAN.md](PLAN.md).
 
 ## Goal
 
@@ -15,7 +18,7 @@ to explain line by line.
 
 ## Implemented in M1: in-memory store
 
-`internal/store.Store` is a `map[string]string` guarded by a `sync.RWMutex`.
+`internal/store.Store` began in M1 as a `map[string]string` guarded by a `sync.RWMutex`.
 `Get` takes the read lock so concurrent reads can proceed together. `Put` takes
 the map write lock; `Delete` checks existence under the read lock and removes
 under the write lock. Each individual operation is atomic; a sequence of calls
@@ -30,8 +33,8 @@ and record the result in `RESULTS.md`. The cost of `RWMutex` is slightly more
 bookkeeping and a more careful explanation. The zero value of `Store` is
 usable because `Put` creates the map under the write lock on first use.
 
-The store keeps no timestamps or tombstones yet. Last-write-wins metadata
-arrives with replication in M5.
+M1 kept no timestamps or tombstones; M5 adds versioned last-write-wins entries
+and tombstones on top of the same map.
 
 ## Implemented in M2: WAL, recovery, and snapshots
 
@@ -40,11 +43,12 @@ data directory: `wal.log`, `snapshot`, and the transient `snapshot.tmp`.
 `store.New()` and the zero value remain in-memory-only and perform no I/O.
 
 **WAL record format.** Each record is a 4-byte big-endian payload length, a
-4-byte big-endian IEEE CRC32 of the payload, and the payload bytes. The payload
-is JSON describing one absolute operation (`put` or `delete`); keys and values
-are JSON byte arrays so base64 preserves arbitrary bytes, including invalid
-UTF-8. The WAL package treats payloads as opaque bytes; operation encoding and
-decoding live in `internal/store`.
+4-byte big-endian IEEE CRC32 of the payload, and the payload bytes. The M2
+payload is JSON describing one absolute operation (`put` or `delete`); keys and
+values are JSON byte arrays so base64 preserves arbitrary bytes, including
+invalid UTF-8. M5 adds versioned `putv`/`deletev` records described in its
+section below. The WAL package treats payloads as opaque bytes; operation
+encoding and decoding live in `internal/store`.
 
 **Write path.** `Put` and `Delete` take a writer mutex, append the record to
 the WAL (fsyncing when the policy is `always`), and only then mutate the map
@@ -159,9 +163,9 @@ directory is assumed until a file lock arrives in M7.
 
 ## Implemented in M4: consistent hashing ring
 
-`internal/ring.Ring` maps a key to an ordered list of physical nodes. The
-coordinator in M5 will use the first `N` entries as its preference list, so the
-ring deliberately returns node IDs only: network addresses stay in the M5
+`internal/ring.Ring` maps a key to an ordered list of physical nodes. The M5
+coordinator uses the first `N` entries as its preference list, so the ring
+deliberately returns node IDs only: network addresses will stay in the M7
 transport configuration.
 
 **Positions.** Every physical node owns `V` virtual nodes (vnodes), `100` by
@@ -171,7 +175,7 @@ is hashed directly. The hash is the first 8 bytes of SHA-1, read as a big-endian
 avalanche behaviour: a one-character key change should land in an unrelated
 place on the ring. FNV is faster, but hashing happens once per lookup and once
 per vnode during a membership rebuild, so the cost is small compared with the
-network calls in M5.
+network calls in later milestones.
 
 **Lookup.** All vnode positions are kept in one slice sorted by `(hash, node,
 vnode)`. `Lookup(key, n)` hashes the key, binary-searches for the first entry
@@ -214,10 +218,164 @@ zero value is an empty ring with the default vnode count.
 
 **Limits.** Membership is static in each process; there is no gossip or
 automatic discovery (M9 is a possible stretch). The ring has no health
-awareness, so M5 and M6 must skip failed replicas and handle read repair. All
-nodes have equal weight; rack awareness and per-node capacity weighting are out
-of scope. Memory is `O(N × V)` entries, which is fine for a small cluster but
+awareness: the M5 coordinator treats replica errors as failed calls and
+tolerates a minority of failures, while M6 adds failure tracking and read
+repair. All nodes have equal weight; rack awareness and per-node capacity
+weighting are out of scope. Memory is `O(N × V)` entries, which is fine for a small cluster but
 would need a different structure at thousands of nodes.
+
+## Implemented in M5: replication and quorum
+
+`internal/replication.Coordinator` combines `internal/ring` with a `Replica`
+interface (`PutVersioned`, `GetVersioned`). M5 provides the coordinator library
+and tests against in-process fake replicas; peer-to-peer HTTP transport, CLI
+flags, and wiring the HTTP API through the coordinator arrive with the cluster
+milestone (M7). Defaults are N=3, W=2, R=2 (`DefaultConfig`), configurable in
+`Config`. `New` validates positive N/W/R, `W <= N`, `R <= N`, non-negative
+timeout (zero selects `DefaultTimeout`, 2 seconds), a non-nil ring and replica
+map, non-empty local and replica IDs, and copies the replica map. `New` does
+not reject `W + R <= N`, because weaker quorums are valid when configured
+deliberately; `Config.QuorumIntersects` reports whether `W + R > N`. Every
+operation derives a context with the configured timeout. An already-canceled
+parent context returns its context error unchanged before fan-out; cancellation
+or deadline expiry after fan-out returns `ErrUnavailable` wrapping the context
+error. Ring lookup errors are wrapped so callers can still use `errors.Is`.
+
+**Versioned entries and LWW.** The store's internal map is now
+`map[string]Entry`, where an `Entry` has `Value`, `Tombstone`, and
+`Version{Timestamp int64, NodeID string}`. Higher timestamps win; equal
+timestamps are broken by the lexicographically higher node ID so every replica
+resolves a tie identically. The coordinator assigns timestamps from the wall
+clock, but a mutex-guarded `lastTimestamp` makes its timestamps strictly
+increasing even if the clock repeats or moves backwards, and uses its local ID
+as `NodeID`. This is a simple monotonic wall-clock timestamp rather than a full
+hybrid logical clock: nodes can still have skewed clocks, so real-time ordering
+across coordinators depends on the clock and the deterministic tie-break. A
+full HLC or vector clocks remain future options.
+
+`Store.PutVersioned` stores an entry only if its version is newer than the
+current entry. It reports `true` when the write was applied or the identical
+entry was already present, and `false` for a stale version or a conflicting
+entry with the same version; rejected writes add no WAL record. Identical
+retries are therefore safe to acknowledge without writing again.
+`Store.DeleteVersioned` writes a tombstone at the given version, and
+`Store.GetVersioned` returns tombstones as present so replication can resolve
+them by version. Versioned mutations reject the zero `Version` with
+`ErrInvalidVersion`, because the zero version is reserved for legacy
+unversioned entries and could not be distinguished from them after reopen.
+Tombstones carry no value: the store normalizes a tombstone's
+value to the empty string on write, WAL replay, and snapshot decode.
+`Entry.Compare` extends version ordering with a deterministic tombstone-first,
+then value tie-break for read resolution of the invalid case where two
+coordinator writes share a version; store writes still require a strictly newer
+version.
+
+`Put`/`Get`/`Delete` remain unversioned single-node helpers for the M3 HTTP
+API: `Put` overwrites unconditionally, while `Get` and `Delete` hide
+tombstones. Raw and versioned mutations cannot be mixed on one store: the
+first mutation selects the mode and a mutation from the other mode returns
+`ErrMixedOperations`, so raw `Put`/`Delete` cannot erase version or tombstone
+metadata once a store is used as a replica. `Open` infers versioned mode when
+loaded data contains any versioned or tombstone entry. Reads are allowed in
+either mode. M7 must route replicated HTTP mutations through the coordinator
+rather than the raw store methods.
+
+**Durability format.** Legacy raw `put`/`delete` WAL records use format version
+1 and keep unconditional replay semantics. Versioned writes use format version
+2 `putv`/`deletev` records with optional `ts` and `node` fields. Replay accepts
+both versions but rejects an operation from the wrong version, so an older
+binary sees version 2 records as an unsupported operation version rather than
+silently ignoring them. Snapshots are now format version 2 and include each
+entry's timestamp, node ID, and tombstone flag; decoding still accepts legacy
+version 1 snapshots as unversioned entries. On replay, versioned records are
+applied only when newer than the current entry, so an old WAL record replayed
+over a newer snapshot during compaction's crash window cannot regress state.
+Tombstones survive WAL replay, compaction, and snapshots; there is no tombstone
+garbage collection yet.
+
+**Write path.** `Put` and `Delete` compute a new version, resolve the N
+preference-list replicas with `ring.Lookup(key, N)`, and fan out one
+`PutVersioned` call per replica with one goroutine per replica (bounded by N).
+`Replica.PutVersioned` returns `(applied bool, err error)`; the coordinator
+counts a replica only when that call succeeds with `applied == true` (stored,
+or an identical entry was already present). A stale or conflicting rejection
+returns `applied == false` and counts as a failed replica, so it cannot fill
+the write quorum. The coordinator returns `nil` once W replicas acknowledge,
+canceling pending calls through the operation context. A result channel of
+capacity N means canceled stragglers can still send and exit without blocking;
+when the context becomes ready, the coordinator drains already-buffered results
+before deciding whether quorum was reached. Partial writes may remain on
+replicas that did not acknowledge; this is safe because retried or later
+writes are ordered by version, and M6 adds repair/hinted handoff. Fewer than W
+acknowledgements or an expired context returns `ErrUnavailable` with the
+per-replica failures and context error wrapped. A missing replica entry for a
+ring node counts as a failed replica.
+
+**Read path.** `Get` resolves the same N preference replicas, fans out
+`GetVersioned`, and returns once R successful responses arrive. A missing key
+or tombstone counts as a successful response; an error does not. Among the
+responses received it picks the newest entry using `Entry.Compare`. If the
+newest entry is a tombstone or no entry exists, `Get` returns `("", false,
+nil)`; an empty value returns `("", true, nil)`. Fewer than R successful
+responses or a timeout returns `ErrUnavailable`; as on writes, buffered results
+are drained first when the context becomes ready. Sending requests to all N
+replicas but waiting for only R means one slow or dead replica does not block
+reads even before failure detection exists; the cost is N-R extra read RPCs
+per operation. Read repair is deferred to M6.
+
+**Quorum guarantee.** With `W + R > N`, any set of R read responses intersects
+any set of W write acknowledgements, so a read sees the newest acknowledged
+write when there are no partitions. Because a replica only acknowledges when
+it holds the entry (applied or identical duplicate), a stale rejection cannot
+stand in for a write acknowledgement. Under a partition the coordinator may
+return `ErrUnavailable` or stale data until repair; `Config.QuorumIntersects`
+exposes whether the configured N, W, R values give the intersection property.
+Deletes are versioned tombstones, so on replicas using versioned operations a
+stale replica cannot resurrect a deleted key; raw mutations are rejected once a
+store is in versioned mode.
+
+**Limits.** M5 has no real peer-to-peer transport, no CLI flags, and no HTTP
+API integration yet. There is no heartbeat failure detector, hinted handoff,
+or read repair (M6), no tombstone GC, no retry loop around partial failures or
+stale rejections, and no cross-coordinator clock synchronization. Coordinator
+timestamps saturate at `math.MaxInt64` to avoid overflow and restart from the
+wall clock when the process restarts. Writes can leave partial state on
+replicas, which is intentional and safe under version ordering. `Delete`
+reports only success or error, not whether the key existed.
+
+## Implemented in M6: failure detection, hinted handoff, and read repair
+
+`internal/failure.Detector` tracks peer liveness with periodic heartbeat probes
+(`Interval` 500ms, `ProbeTimeout` 300ms). Each peer starts `Alive` and moves
+to `Suspect` after `SuspectTimeout` (1.5s) without a successful heartbeat and to
+`Down` after `DownTimeout` (3s). Any successful probe or `RecordHeartbeat`
+returns the peer to `Alive` and notifies subscribers outside the detector mutex.
+
+**Hinted handoff.** When `Coordinator` is configured with a `Detector` via
+`NewWithOptions`, `Put` and `Delete` skip `Down` replicas without wasting an
+RPC, while still sending RPCs to `Suspect` replicas. Once an acknowledged write
+reaches `W` replicas, the coordinator records a hint in an in-memory `hintStore`
+for any `Down` or failing replica (collecting remaining in-flight replicas in a
+bounded background task). Hints coalesce per `(node, key)` using `Entry.Compare`
+and are capped per target node (`DefaultMaxHintsPerNode = 10000`) so memory stays
+bounded. Writes still require `W` real replica acknowledgements (strict quorum),
+so `W + R > N` read-your-writes is preserved. When the failure detector reports a
+node back to `Alive` (or on `FlushHints` / optional `HintReplayInterval`), the
+coordinator replays queued hints via `PutVersioned` and removes each hint using a
+compare-and-delete check so newer concurrent writes are never lost.
+
+**Read repair.** After `Get` collects `R` responses and returns the newest entry
+to the caller, a bounded background task collects any remaining `N - R`
+responses within the operation timeout and issues `PutVersioned` to every
+responder whose entry was missing or older (`!found || entry.Compare(newest) < 0`),
+including propagating tombstones so lagging replicas cannot resurrect deleted
+keys.
+
+**Limits.** Hints live in coordinator memory rather than on disk or a fallback
+peer: if the coordinator itself crashes before replay, un-replayed hints are
+lost and convergence falls back to read repair (or Merkle-tree anti-entropy in
+M9). Skipping `Down` nodes also means a node that recovers between heartbeat
+probes waits up to one `Interval` to receive traffic again.
 
 ## Target architecture
 
@@ -254,14 +412,16 @@ down replica ---------> hinted handoff ----> replay when it returns
 stale read response --> read repair -------> update lagging replicas
 ```
 
-## Request flow (planned)
+## Request flow
 
-- **Write:** the coordinator hashes the key on the ring to find `N` replicas,
-  writes to them, and returns success after `W` acknowledgements. Each value
-  carries a timestamp and node ID so replicas can resolve conflicts with
-  last-write-wins.
-- **Read:** the coordinator asks `R` replicas, returns the newest value, and
-  repairs replicas that returned older versions.
+- **Write (implemented in `internal/replication` in M5):** the coordinator
+  hashes the key on the ring to find `N` replicas, writes versioned entries to
+  them, and returns success after `W` acknowledgements. Each entry carries a
+  timestamp and node ID so replicas resolve conflicts with last-write-wins.
+- **Read (implemented in `internal/replication` in M5, repaired in M6):** the
+  coordinator asks preference replicas, returns the newest value after `R`
+  successful responses, and repairs any replicas that returned missing or older
+  versions in the background.
 - **Durability:** before a replica acknowledges a write, the record is appended
   to its WAL. A torn or corrupt tail is detected on replay and discarded.
 
@@ -274,12 +434,12 @@ trade-off and its limits will be expanded in M8.
 
 | Component | Responsibility | Milestone |
 | --- | --- | --- |
-| `internal/store` | Mutex-safe in-memory map (M1), WAL-backed durability, snapshots, and compaction (M2). | M1, M2 |
+| `internal/store` | Mutex-safe in-memory map (M1), WAL-backed durability, snapshots, and compaction (M2); versioned LWW entries and tombstones (M5). | M1, M2, M5 |
 | `internal/wal` | Append-only log, fsync policy, CRC-checked replay and tail repair. | M2 |
 | `internal/api` | `/kv/{key}`, `/health`, `/metrics` handlers and plain counters (M3); `/ring` later. | M3 |
 | `internal/ring` | Consistent hash ring with virtual nodes. | M4 |
-| `internal/replication` | Quorum coordinator, read repair, hinted handoff. | M5, M6 |
-| `internal/failure` | Heartbeat-based suspect/down detection. | M6 |
+| `internal/replication` | Quorum coordinator, read repair, and hinted handoff over in-process replicas. | M5, M6 |
+| `internal/failure` | Heartbeat-based `Alive`/`Suspect`/`Down` failure detector. | M6 |
 | `cmd/bench` | Latency percentiles and throughput measurements. | M8 |
 
 ## Guiding choices

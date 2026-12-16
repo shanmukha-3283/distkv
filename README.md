@@ -4,13 +4,16 @@ Target: a Dynamo-style distributed, fault-tolerant key-value store written in
 Go. Planned features are consistent hashing, replication with quorum reads and
 writes, a write-ahead log, failure detection, and repair.
 
-> **Status: M4 consistent hashing ring.** `internal/store` provides a
-> mutex-safe store with optional durability through a CRC-checked WAL and
-> snapshots (`internal/wal`), `internal/api` and `cmd/distkv` serve a
-> single-node HTTP API (`/kv/{key}`, `/health`, `/metrics`), and
-> `internal/ring` maps keys to ordered replica lists with virtual nodes.
-> Replication and failure recovery are not implemented yet. See
-> [docs/PLAN.md](docs/PLAN.md) for the milestone order.
+> **Status: M6 failure detection + repair.** `internal/store` provides a
+> mutex-safe store with versioned LWW entries, tombstones, and optional
+> durability through a CRC-checked WAL and snapshots (`internal/wal`);
+> `internal/api` and `cmd/distkv` serve a single-node HTTP API (`/kv/{key}`,
+> `/health`, `/metrics`); `internal/ring` maps keys to ordered replica lists;
+> `internal/failure` detects `Alive`/`Suspect`/`Down` peers via heartbeats; and
+> `internal/replication` provides a quorum coordinator with read repair and
+> hinted handoff over in-process replicas. HTTP peer transport and the Docker
+> cluster are not implemented yet. See [docs/PLAN.md](docs/PLAN.md) for the
+> milestone order.
 
 ## Requirements
 
@@ -46,10 +49,12 @@ Note that `gofmt -l .` exits successfully even when it lists unformatted files;
 
 ## Layout
 
-Implemented: `internal/store` (in-memory map, snapshots, compaction),
-`internal/wal` (CRC-framed append-only log), `internal/api` (HTTP handlers and
-counters), and `internal/ring` (consistent hash ring with virtual nodes).
-Everything else below is planned.
+Implemented: `internal/store` (in-memory map, versioned entries and tombstones,
+snapshots, compaction), `internal/wal` (CRC-framed append-only log),
+`internal/api` (HTTP handlers and counters), `internal/ring` (consistent hash
+ring with virtual nodes), `internal/failure` (heartbeat failure detector), and
+`internal/replication` (quorum coordinator, read repair, and hinted handoff over
+in-process replicas). Everything else below is planned.
 
 ```text
 cmd/distkv/             node entrypoint and HTTP server lifecycle
@@ -57,8 +62,8 @@ cmd/bench/              load generator
 internal/store/         in-memory map, snapshot/compaction, WAL integration
 internal/wal/           append-only log with CRC and replay
 internal/ring/          consistent hash ring with virtual nodes
-internal/replication/   quorum coordinator, read repair, hinted handoff
-internal/failure/       heartbeat-based failure detector
+internal/replication/   quorum coordinator, read repair, and hinted handoff
+internal/failure/       heartbeat-based failure detector (Alive/Suspect/Down)
 internal/api/           single-node HTTP handlers and plain counters
 deploy/                 Docker Compose cluster
 scripts/chaos.sh        kill/restart nodes during load

@@ -16,13 +16,17 @@ const (
 	snapshotFileName = "snapshot"
 	snapshotTempName = "snapshot.tmp"
 
-	snapshotMagic   = "DKVSNAP1"
-	snapshotVersion = 1
+	snapshotMagic         = "DKVSNAP1"
+	snapshotLegacyVersion = 1
+	snapshotVersion       = 2
 )
 
 type snapshotEntry struct {
-	Key   []byte `json:"key"`
-	Value []byte `json:"value"`
+	Key       []byte `json:"key"`
+	Value     []byte `json:"value"`
+	Timestamp int64  `json:"ts,omitempty"`
+	NodeID    string `json:"node,omitempty"`
+	Tombstone bool   `json:"tombstone,omitempty"`
 }
 
 type snapshotPayload struct {
@@ -31,7 +35,7 @@ type snapshotPayload struct {
 }
 
 // encodeSnapshot returns magic || CRC32(payload) || JSON payload.
-func encodeSnapshot(data map[string]string) ([]byte, error) {
+func encodeSnapshot(data map[string]Entry) ([]byte, error) {
 	keys := make([]string, 0, len(data))
 	for key := range data {
 		keys = append(keys, key)
@@ -40,7 +44,18 @@ func encodeSnapshot(data map[string]string) ([]byte, error) {
 
 	entries := make([]snapshotEntry, 0, len(keys))
 	for _, key := range keys {
-		entries = append(entries, snapshotEntry{Key: []byte(key), Value: []byte(data[key])})
+		entry := data[key]
+		var value []byte
+		if !entry.Tombstone {
+			value = []byte(entry.Value)
+		}
+		entries = append(entries, snapshotEntry{
+			Key:       []byte(key),
+			Value:     value,
+			Timestamp: entry.Version.Timestamp,
+			NodeID:    entry.Version.NodeID,
+			Tombstone: entry.Tombstone,
+		})
 	}
 	payload, err := json.Marshal(snapshotPayload{Version: snapshotVersion, Entries: entries})
 	if err != nil {
@@ -56,7 +71,7 @@ func encodeSnapshot(data map[string]string) ([]byte, error) {
 	return out, nil
 }
 
-func decodeSnapshot(raw []byte) (map[string]string, error) {
+func decodeSnapshot(raw []byte) (map[string]Entry, error) {
 	prefixLen := len(snapshotMagic) + 4
 	if len(raw) < prefixLen || string(raw[:len(snapshotMagic)]) != snapshotMagic {
 		return nil, errors.New("store: corrupt snapshot: bad magic or too short")
@@ -71,21 +86,29 @@ func decodeSnapshot(raw []byte) (map[string]string, error) {
 	if err := json.Unmarshal(payload, &snap); err != nil {
 		return nil, fmt.Errorf("store: corrupt snapshot: %w", err)
 	}
-	if snap.Version != snapshotVersion {
+	if snap.Version != snapshotLegacyVersion && snap.Version != snapshotVersion {
 		return nil, fmt.Errorf("store: unsupported snapshot version %d", snap.Version)
 	}
 
-	data := make(map[string]string, len(snap.Entries))
+	data := make(map[string]Entry, len(snap.Entries))
 	for _, entry := range snap.Entries {
-		data[string(entry.Key)] = string(entry.Value)
+		decoded := Entry{Value: string(entry.Value)}
+		if snap.Version == snapshotVersion {
+			decoded.Version = Version{Timestamp: entry.Timestamp, NodeID: entry.NodeID}
+			decoded.Tombstone = entry.Tombstone
+			if decoded.Tombstone {
+				decoded.Value = ""
+			}
+		}
+		data[string(entry.Key)] = decoded
 	}
 	return data, nil
 }
 
-func readSnapshot(path string) (map[string]string, int64, error) {
+func readSnapshot(path string) (map[string]Entry, int64, error) {
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return make(map[string]string), 0, nil
+		return make(map[string]Entry), 0, nil
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: read snapshot: %w", err)
@@ -99,7 +122,7 @@ func readSnapshot(path string) (map[string]string, int64, error) {
 
 // writeSnapshot atomically replaces path with a snapshot of data: it writes a
 // temp file, fsyncs it, renames it into place, and fsyncs the directory.
-func writeSnapshot(path string, data map[string]string) (err error) {
+func writeSnapshot(path string, data map[string]Entry) (err error) {
 	raw, err := encodeSnapshot(data)
 	if err != nil {
 		return err
