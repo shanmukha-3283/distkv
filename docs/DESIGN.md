@@ -1,14 +1,13 @@
 # distkv design
 
-> **Status: M6 failure detection + repair.** `internal/store` implements a
-> mutex-safe map with versioned entries, tombstones, and optional WAL/snapshot
-> durability, `internal/wal` provides the log, `internal/api` plus
-> `cmd/distkv` serve the single-node HTTP API, `internal/ring` maps keys to
-> ordered replica lists, `internal/failure` tracks peer health (`Alive`,
-> `Suspect`, `Down`) via heartbeats, and `internal/replication` provides the
-> quorum coordinator with read repair and hinted handoff over in-process
-> replicas. HTTP peer transport and the Docker cluster remain later milestones
-> in [PLAN.md](PLAN.md).
+> **Status: M7 cluster in Docker.** `internal/store` implements a mutex-safe
+> map with versioned entries, tombstones, WAL/snapshot durability, and a
+> `LOCK`-file directory guard; `internal/wal` provides the log; `internal/ring`
+> maps keys to ordered replica lists; `internal/failure` tracks peer health via
+> heartbeats; `internal/replication` provides quorum coordination, read repair,
+> and hinted handoff; and `internal/api` + `cmd/distkv` + `deploy/docker-compose.yml`
+> run a 3-node replicated HTTP+JSON cluster. Benchmarks and final CAP/partition
+> analysis remain M8 in [PLAN.md](PLAN.md).
 
 ## Goal
 
@@ -377,6 +376,35 @@ lost and convergence falls back to read repair (or Merkle-tree anti-entropy in
 M9). Skipping `Down` nodes also means a node that recovers between heartbeat
 probes waits up to one `Interval` to receive traffic again.
 
+## Implemented in M7: HTTP peer transport, cluster CLI, and Docker cluster
+
+`cmd/distkv` runs in single-node mode by default, or in replicated cluster mode
+when `--id` or `--peers` is set (`--id`, `--peers`, `--n`, `--w`, `--r`). Every
+cluster node exposes the client endpoints (`/kv/{key}`, `/ring`, `/health`,
+`/metrics`) and internal replica endpoints (`PUT/GET /internal/kv/{key}`) on the
+same HTTP listener.
+
+**Transport and wiring.** The coordinator routes local writes/reads through
+`LocalReplica` directly into `*store.Store` (avoiding loopback HTTP) and routes
+remote replica RPCs through `PeerReplica` (`PUT/GET /internal/kv/{key}` with
+JSON + base64 `[]byte` values, version timestamps, node IDs, and tombstone
+flags). A shared `PeerProber` drives `internal/failure.Detector` against peers'
+`GET /health` endpoints, and `GET /ring` exposes node states, `pending_hints`,
+and optional `?key=` preference lists. Client operations return `503` when quorum
+(`ErrUnavailable`) cannot be reached, and `DELETE /kv/{key}` is idempotent (`204`
+on quorum tombstone write). `store.Open` acquires an exclusive non-blocking
+`flock` on `<data-dir>/LOCK` on Unix so two processes cannot share a data
+directory.
+
+**Docker and chaos testing.** `Dockerfile` builds a static `distkv` binary into
+Alpine, and `deploy/docker-compose.yml` defines a 3-node cluster (`node1`,
+`node2`, `node3` on ports `8081..8083`, `N=3, W=2, R=2`) with per-node named
+volumes and healthchecks. `scripts/chaos.sh` drives writes against a surviving
+node, kills `node3` mid-load, verifies zero acknowledged-write loss while
+`node3` is down, restarts `node3`, and verifies convergence after recovery. An
+in-process multi-node Go integration test (`TestClusterZeroAcknowledgedWriteLossOnNodeKill`)
+verifies the same property deterministically under `-race`.
+
 ## Target architecture
 
 ```text
@@ -434,12 +462,13 @@ trade-off and its limits will be expanded in M8.
 
 | Component | Responsibility | Milestone |
 | --- | --- | --- |
-| `internal/store` | Mutex-safe in-memory map (M1), WAL-backed durability, snapshots, and compaction (M2); versioned LWW entries and tombstones (M5). | M1, M2, M5 |
+| `internal/store` | Mutex-safe in-memory map (M1), WAL-backed durability, snapshots, compaction (M2), versioned LWW entries/tombstones (M5), and directory lock (M7). | M1, M2, M5, M7 |
 | `internal/wal` | Append-only log, fsync policy, CRC-checked replay and tail repair. | M2 |
-| `internal/api` | `/kv/{key}`, `/health`, `/metrics` handlers and plain counters (M3); `/ring` later. | M3 |
+| `internal/api` | `/kv/{key}`, `/health`, `/metrics`, `/ring`, `/internal/kv/{key}`, and HTTP peer client/prober. | M3, M7 |
 | `internal/ring` | Consistent hash ring with virtual nodes. | M4 |
-| `internal/replication` | Quorum coordinator, read repair, and hinted handoff over in-process replicas. | M5, M6 |
+| `internal/replication` | Quorum coordinator, read repair, and hinted handoff. | M5, M6 |
 | `internal/failure` | Heartbeat-based `Alive`/`Suspect`/`Down` failure detector. | M6 |
+| `cmd/distkv` | Single-node and cluster node binary (`--id`, `--peers`, `--n`, `--w`, `--r`). | M0, M2, M3, M7 |
 | `cmd/bench` | Latency percentiles and throughput measurements. | M8 |
 
 ## Guiding choices

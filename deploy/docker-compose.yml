@@ -1,0 +1,80 @@
+services:
+  node1:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command:
+      - --id=node1
+      - --addr=0.0.0.0:8080
+      - --data-dir=/data
+      - --n=3
+      - --w=2
+      - --r=2
+      - --peers=node1=http://node1:8080,node2=http://node2:8080,node3=http://node3:8080
+    ports:
+      - "8081:8080"
+    volumes:
+      - node1-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+    networks:
+      - distkv-net
+
+  node2:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command:
+      - --id=node2
+      - --addr=0.0.0.0:8080
+      - --data-dir=/data
+      - --n=3
+      - --w=2
+      - --r=2
+      - --peers=node1=http://node1:8080,node2=http://node2:8080,node3=http://node3:8080
+    ports:
+      - "8082:8080"
+    volumes:
+      - node2-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+    networks:
+      - distkv-net
+
+  node3:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command:
+      - --id=node3
+      - --addr=0.0.0.0:8080
+      - --data-dir=/data
+      - --n=3
+      - --w=2
+      - --r=2
+      - --peers=node1=http://node1:8080,node2=http://node2:8080,node3=http://node3:8080
+    ports:
+      - "8083:8080"
+    volumes:
+      - node3-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+    networks:
+      - distkv-net
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+
+networks:
+  distkv-net:

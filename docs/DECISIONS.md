@@ -404,3 +404,43 @@ One entry per milestone: what changed, why, trade-offs considered.
     failure detection and convergence logic is verified deterministically
     in-process first.
 
+## M7 - Cluster in Docker (2026-12-17)
+
+- **What:** Added an exclusive `flock`-based data-directory lock (`LOCK`) in
+  `internal/store` (`ErrLocked` on duplicate `Open`), extended `internal/api`
+  with cluster-mode coordinator routing on `/kv/{key}` (`503` on
+  `ErrUnavailable`), internal replica RPC endpoints `PUT/GET /internal/kv/{key}`,
+  `GET /ring` (including optional `?key=` preference-list lookup), `LocalReplica`,
+  `PeerReplica`, and `PeerProber` over HTTP + JSON. Wired `--id`, `--peers`,
+  `--n`, `--w`, and `--r` into `cmd/distkv`, added a multi-stage `Dockerfile`,
+  a 3-node `deploy/docker-compose.yml`, `scripts/chaos.sh`, and cluster
+  integration tests in `internal/api/cluster_test.go` and
+  `cmd/distkv/cluster_test.go` proving zero acknowledged-write loss and
+  full convergence when a node is killed mid-load and restarted (`N=3, W=2, R=2`).
+- **Why:** Connect the ring, quorum coordinator, failure detector, repair, and
+  durable WAL into real multi-process nodes communicating over HTTP + JSON, and
+  verify survival and convergence under node kills in both automated Go tests
+  and a reproducible Docker Compose setup.
+- **Trade-offs:**
+  - Every node serves client endpoints (`/kv/{key}`, `/ring`, `/health`,
+    `/metrics`) and internal replica endpoints (`/internal/kv/{key}`) on the
+    same HTTP listener rather than running a separate internal port. One port
+    keeps Compose config, `--addr`, and `--peers` minimal, at the cost of
+    relying on network isolation (not built-in auth) to protect `/internal/kv`.
+  - `PeerReplica` encodes values as base64 byte slices inside JSON envelopes
+    (`Value []byte`), preserving arbitrary binary bytes including NUL and
+    invalid UTF-8 without custom framing, at a ~33% payload size overhead.
+  - The local node's own replica inside `Coordinator` uses `LocalReplica`
+    directly against `*store.Store` rather than making a loopback HTTP call,
+    avoiding serialization and socket overhead for local writes/reads.
+  - Cluster `DELETE /kv/{key}` returns `204 No Content` unconditionally on
+    quorum success (instead of `404` when missing, as single-node M3 does)
+    because `Coordinator.Delete` writes a versioned tombstone without checking
+    prior existence.
+  - Static `--peers` (`id=url,...`) tolerates whether the local `--id` is
+    included in `--peers` or omitted (when omitted, `--addr` is added), so all
+    containers in Compose can share the same peer list string.
+  - `store.Open` acquires a non-blocking `flock` on `<data-dir>/LOCK` on Unix
+    systems (`!unix` platforms fall back to a no-op), preventing two `distkv`
+    processes from corrupting the same WAL directory.
+

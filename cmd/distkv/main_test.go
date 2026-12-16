@@ -168,10 +168,28 @@ func TestRunFlagErrors(t *testing.T) {
 			wantErr:  "flag provided but not defined",
 		},
 		{
-			name:     "deferred id flag",
-			args:     func(dir string) []string { return []string{"--data-dir", dir, "--id", "n1"} },
+			name:     "peers without id",
+			args:     func(dir string) []string { return []string{"--data-dir", dir, "--peers", "n2=127.0.0.1:8082"} },
 			wantCode: 2,
-			wantErr:  "flag provided but not defined",
+			wantErr:  "--id is required in cluster mode",
+		},
+		{
+			name:     "invalid peers entry",
+			args:     func(dir string) []string { return []string{"--data-dir", dir, "--id", "n1", "--peers", "bad-peer"} },
+			wantCode: 2,
+			wantErr:  "invalid peer",
+		},
+		{
+			name:     "n exceeds cluster node count",
+			args:     func(dir string) []string { return []string{"--data-dir", dir, "--id", "n1", "--n", "3"} },
+			wantCode: 2,
+			wantErr:  "exceeds cluster node count",
+		},
+		{
+			name:     "w exceeds n",
+			args:     func(dir string) []string { return []string{"--data-dir", dir, "--n", "3", "--w", "4"} },
+			wantCode: 2,
+			wantErr:  "invalid quorum parameters",
 		},
 		{
 			name:     "unexpected argument",
@@ -299,7 +317,7 @@ func (f closeFunc) Close() error {
 
 func TestCloseWithTimeout(t *testing.T) {
 	block := make(chan struct{})
-	err := closeWithTimeout(closeFunc(func() error {
+	err := closeWithTimeout("store", closeFunc(func() error {
 		<-block
 		return nil
 	}), 20*time.Millisecond)
@@ -309,7 +327,7 @@ func TestCloseWithTimeout(t *testing.T) {
 	close(block)
 
 	closeErr := errors.New("close failed")
-	err = closeWithTimeout(closeFunc(func() error { return closeErr }), time.Second)
+	err = closeWithTimeout("store", closeFunc(func() error { return closeErr }), time.Second)
 	if !errors.Is(err, closeErr) {
 		t.Errorf("closeWithTimeout() error = %v, want error wrapping %v", err, closeErr)
 	}

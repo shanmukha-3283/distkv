@@ -4,16 +4,14 @@ Target: a Dynamo-style distributed, fault-tolerant key-value store written in
 Go. Planned features are consistent hashing, replication with quorum reads and
 writes, a write-ahead log, failure detection, and repair.
 
-> **Status: M6 failure detection + repair.** `internal/store` provides a
-> mutex-safe store with versioned LWW entries, tombstones, and optional
-> durability through a CRC-checked WAL and snapshots (`internal/wal`);
-> `internal/api` and `cmd/distkv` serve a single-node HTTP API (`/kv/{key}`,
-> `/health`, `/metrics`); `internal/ring` maps keys to ordered replica lists;
-> `internal/failure` detects `Alive`/`Suspect`/`Down` peers via heartbeats; and
-> `internal/replication` provides a quorum coordinator with read repair and
-> hinted handoff over in-process replicas. HTTP peer transport and the Docker
-> cluster are not implemented yet. See [docs/PLAN.md](docs/PLAN.md) for the
-> milestone order.
+> **Status: M7 cluster in Docker.** `internal/store` provides a mutex-safe
+> store with versioned LWW entries, tombstones, WAL/snapshot durability
+> (`internal/wal`), and directory locking; `internal/ring` maps keys to ordered
+> replica lists; `internal/failure` detects `Alive`/`Suspect`/`Down` peers via
+> heartbeats; `internal/replication` provides quorum coordination with read
+> repair and hinted handoff; and `internal/api` + `cmd/distkv` +
+> `deploy/docker-compose.yml` run a 3-node HTTP+JSON cluster. Benchmarks
+> (`cmd/bench`) remain planned in [docs/PLAN.md](docs/PLAN.md).
 
 ## Requirements
 
@@ -30,13 +28,22 @@ writes, a write-ahead log, failure detection, and repair.
 | `make run` | Serves HTTP on `127.0.0.1:8080` with storage under `data/`. |
 | `make bench` | Placeholder benchmark target; replaced when `cmd/bench` arrives in M8. |
 
-The node binary accepts `--addr` (default `127.0.0.1:8080`), `--data-dir`
-(default `data`), `--fsync` (`always`, the default, or `never`), and
-`--max-value-bytes` (default 1 MiB). It opens/replays the store, serves
-`PUT/GET/DELETE /kv/{key}`, `GET /health`, and `GET /metrics`, and shuts down on
-SIGINT/SIGTERM. Values are raw request/response bytes; missing reads and deletes
-return `404`, oversized PUTs return `413`, and errors are JSON. Binding a
-non-loopback address prints a warning; run one process per data directory.
+The node binary runs in single-node mode by default, accepting `--addr`
+(default `127.0.0.1:8080`), `--data-dir` (default `data`), `--fsync` (`always`,
+the default, or `never`), and `--max-value-bytes` (default 1 MiB). Passing
+`--id` and `--peers` (`id=url,...`) enables replicated cluster mode with
+`--n` (default `3`), `--w` (default `2`), and `--r` (default `2`), exposing
+`/kv/{key}`, `/ring`, `/health`, `/metrics`, and internal `/internal/kv/{key}`.
+An exclusive `LOCK` file prevents two processes from opening the same data
+directory.
+
+### Docker Compose Cluster & Chaos Test
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d --build
+./scripts/chaos.sh
+docker compose -f deploy/docker-compose.yml down -v
+```
 
 Run the verification commands directly:
 
@@ -49,24 +56,21 @@ Note that `gofmt -l .` exits successfully even when it lists unformatted files;
 
 ## Layout
 
-Implemented: `internal/store` (in-memory map, versioned entries and tombstones,
-snapshots, compaction), `internal/wal` (CRC-framed append-only log),
-`internal/api` (HTTP handlers and counters), `internal/ring` (consistent hash
-ring with virtual nodes), `internal/failure` (heartbeat failure detector), and
-`internal/replication` (quorum coordinator, read repair, and hinted handoff over
-in-process replicas). Everything else below is planned.
+Implemented: `internal/store`, `internal/wal`, `internal/api`, `internal/ring`,
+`internal/failure`, `internal/replication`, `cmd/distkv`, `Dockerfile`,
+`deploy/docker-compose.yml`, and `scripts/chaos.sh`. Planned: `cmd/bench` (M8).
 
 ```text
-cmd/distkv/             node entrypoint and HTTP server lifecycle
-cmd/bench/              load generator
-internal/store/         in-memory map, snapshot/compaction, WAL integration
+cmd/distkv/             single-node and replicated cluster entrypoint
+cmd/bench/              load generator (planned M8)
+internal/store/         in-memory map, versioned entries, snapshots, WAL, dir lock
 internal/wal/           append-only log with CRC and replay
 internal/ring/          consistent hash ring with virtual nodes
 internal/replication/   quorum coordinator, read repair, and hinted handoff
 internal/failure/       heartbeat-based failure detector (Alive/Suspect/Down)
-internal/api/           single-node HTTP handlers and plain counters
-deploy/                 Docker Compose cluster
-scripts/chaos.sh        kill/restart nodes during load
+internal/api/           client/internal HTTP handlers, /ring, /metrics, peer client
+deploy/                 Docker Compose 3-node cluster
+scripts/chaos.sh        kill/restart node3 during load and verify convergence
 docs/                   PLAN, DESIGN, DECISIONS, RESULTS
 ```
 

@@ -1,5 +1,5 @@
-// Command distkv is a single-node key-value store with a durable WAL and
-// snapshot and an HTTP API.
+// Command distkv runs a single-node or replicated Dynamo-style key-value
+// store node with a durable WAL and snapshot and an HTTP + JSON API.
 package main
 
 import (
@@ -10,20 +10,30 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"distkv/internal/api"
+	"distkv/internal/failure"
+	"distkv/internal/replication"
+	"distkv/internal/ring"
 	"distkv/internal/store"
 	"distkv/internal/wal"
 )
 
 const defaultAddr = "127.0.0.1:8080"
 
-var shutdownTimeout = 5 * time.Second
+var (
+	shutdownTimeout       = 5 * time.Second
+	defaultDetectorConfig = failure.DefaultConfig()
+	defaultHintInterval   = 500 * time.Millisecond
+)
 
 type listenFunc func(network, address string) (net.Listener, error)
 
@@ -71,6 +81,11 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, liste
 	dataDir := flags.String("data-dir", "data", "directory for the WAL and snapshot")
 	fsync := flags.String("fsync", "always", "fsync policy: always or never")
 	maxValueBytes := flags.Int64("max-value-bytes", api.DefaultMaxValueBytes, "maximum PUT request body size in bytes")
+	nodeID := flags.String("id", "", "node ID (enables cluster mode when set or when --peers is set)")
+	peersFlag := flags.String("peers", "", "comma-separated peer list id=url (e.g. n1=http://n1:8080,n2=http://n2:8080)")
+	nReplicas := flags.Int("n", replication.DefaultN, "replication factor N")
+	wQuorum := flags.Int("w", replication.DefaultW, "write quorum W")
+	rQuorum := flags.Int("r", replication.DefaultR, "read quorum R")
 
 	if err := flags.Parse(args); err != nil {
 		return 2
@@ -83,11 +98,36 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, liste
 		fmt.Fprintln(stderr, "distkv: max-value-bytes must be positive")
 		return 2
 	}
+	if *nReplicas < 1 || *wQuorum < 1 || *rQuorum < 1 || *wQuorum > *nReplicas || *rQuorum > *nReplicas {
+		fmt.Fprintf(stderr, "distkv: invalid quorum parameters n=%d w=%d r=%d\n", *nReplicas, *wQuorum, *rQuorum)
+		return 2
+	}
 
 	policy, err := wal.ParseSyncPolicy(*fsync)
 	if err != nil {
 		fmt.Fprintln(stderr, "distkv:", err)
 		return 2
+	}
+
+	clusterMode := *nodeID != "" || *peersFlag != ""
+	var peers map[string]string
+	if clusterMode {
+		if *nodeID == "" {
+			fmt.Fprintln(stderr, "distkv: --id is required in cluster mode")
+			return 2
+		}
+		peers, err = parsePeers(*peersFlag)
+		if err != nil {
+			fmt.Fprintln(stderr, "distkv:", err)
+			return 2
+		}
+		if _, ok := peers[*nodeID]; !ok {
+			peers[*nodeID] = "http://" + *addr
+		}
+		if *nReplicas > len(peers) {
+			fmt.Fprintf(stderr, "distkv: --n (%d) exceeds cluster node count (%d)\n", *nReplicas, len(peers))
+			return 2
+		}
 	}
 
 	s, err := store.Open(*dataDir, store.Options{SyncPolicy: policy})
@@ -122,8 +162,30 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, liste
 		fmt.Fprintf(stderr, "distkv: warning: listening on non-loopback address %s\n", ln.Addr())
 	}
 
+	apiOpts := api.Options{MaxValueBytes: *maxValueBytes}
+	var (
+		coord        *replication.Coordinator
+		detectorStop context.CancelFunc
+		detectorDone chan struct{}
+	)
+	if clusterMode {
+		var clusterCancel context.CancelFunc
+		coord, detectorDone, clusterCancel, err = setupCluster(s, *nodeID, *nReplicas, *wQuorum, *rQuorum, peers, &apiOpts)
+		if err != nil {
+			fmt.Fprintln(stderr, "distkv:", err)
+			if closeErr := ln.Close(); closeErr != nil {
+				fmt.Fprintln(stderr, "distkv: close listener:", closeErr)
+			}
+			if closeErr := s.Close(); closeErr != nil {
+				fmt.Fprintln(stderr, "distkv:", closeErr)
+			}
+			return 1
+		}
+		detectorStop = clusterCancel
+	}
+
 	srv := &http.Server{
-		Handler:           api.NewWithOptions(s, api.Options{MaxValueBytes: *maxValueBytes}),
+		Handler:           api.NewWithOptions(s, apiOpts),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -158,7 +220,20 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, liste
 		}
 	}
 
-	if closeErr := closeWithTimeout(s, shutdownTimeout); closeErr != nil {
+	if detectorStop != nil {
+		detectorStop()
+	}
+	if detectorDone != nil {
+		if waitErr := waitChanWithTimeout(detectorDone, shutdownTimeout); waitErr != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("stop failure detector: %w", waitErr))
+		}
+	}
+	if coord != nil {
+		if closeErr := closeWithTimeout("coordinator", coord, shutdownTimeout); closeErr != nil {
+			runErr = errors.Join(runErr, closeErr)
+		}
+	}
+	if closeErr := closeWithTimeout("store", s, shutdownTimeout); closeErr != nil {
 		runErr = errors.Join(runErr, closeErr)
 	}
 	if runErr != nil {
@@ -168,14 +243,150 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, liste
 	return 0
 }
 
+func setupCluster(
+	s *store.Store,
+	nodeID string,
+	n, w, r int,
+	peers map[string]string,
+	apiOpts *api.Options,
+) (*replication.Coordinator, chan struct{}, context.CancelFunc, error) {
+	nodeIDs := make([]string, 0, len(peers))
+	for id := range peers {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Strings(nodeIDs)
+
+	hashRing, err := ring.New(ring.DefaultVnodes, nodeIDs...)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("build ring: %w", err)
+	}
+
+	peerClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     30 * time.Second,
+		},
+	}
+
+	replicas := make(map[string]replication.Replica, len(nodeIDs))
+	remotePeers := make(map[string]string)
+	remoteIDs := make([]string, 0, len(nodeIDs))
+	for _, id := range nodeIDs {
+		if id == nodeID {
+			localRep, err := api.NewLocalReplica(s)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			replicas[id] = localRep
+			continue
+		}
+		rep, err := api.NewPeerReplica(peers[id], peerClient)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		replicas[id] = rep
+		remotePeers[id] = peers[id]
+		remoteIDs = append(remoteIDs, id)
+	}
+
+	var (
+		detector     *failure.Detector
+		detectorDone chan struct{}
+		clusterCtx   context.Context
+		clusterStop  context.CancelFunc
+	)
+	if len(remoteIDs) > 0 {
+		prober, err := api.NewPeerProber(remotePeers, peerClient)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		detector, err = failure.New(defaultDetectorConfig, prober, remoteIDs...)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("create failure detector: %w", err)
+		}
+		clusterCtx, clusterStop = context.WithCancel(context.Background())
+		detectorDone = make(chan struct{})
+		go func() {
+			defer close(detectorDone)
+			_ = detector.Run(clusterCtx)
+		}()
+	}
+
+	coord, err := replication.NewWithOptions(
+		replication.Config{N: n, W: w, R: r},
+		hashRing,
+		nodeID,
+		replicas,
+		replication.Options{
+			Detector:           detector,
+			HintReplayInterval: defaultHintInterval,
+		},
+	)
+	if err != nil {
+		if clusterStop != nil {
+			clusterStop()
+		}
+		if detectorDone != nil {
+			<-detectorDone
+		}
+		return nil, nil, nil, fmt.Errorf("create coordinator: %w", err)
+	}
+
+	apiOpts.Coordinator = coord
+	apiOpts.VersionedStore = s
+	apiOpts.Cluster = &api.ClusterInfo{
+		NodeID:   nodeID,
+		N:        n,
+		W:        w,
+		R:        r,
+		Ring:     hashRing,
+		Peers:    peers,
+		Detector: detector,
+	}
+	return coord, detectorDone, clusterStop, nil
+}
+
+func parsePeers(raw string) (map[string]string, error) {
+	peers := make(map[string]string)
+	if strings.TrimSpace(raw) == "" {
+		return peers, nil
+	}
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			return nil, errors.New("empty peer entry in --peers")
+		}
+		id, addr, ok := strings.Cut(item, "=")
+		id = strings.TrimSpace(id)
+		addr = strings.TrimSpace(addr)
+		if !ok || id == "" || addr == "" {
+			return nil, fmt.Errorf("invalid peer %q: expected id=url", item)
+		}
+		if _, dup := peers[id]; dup {
+			return nil, fmt.Errorf("duplicate peer id %q in --peers", id)
+		}
+		if !strings.Contains(addr, "://") {
+			addr = "http://" + addr
+		}
+		u, err := url.Parse(addr)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("invalid peer url %q for %q", addr, id)
+		}
+		peers[id] = strings.TrimRight(addr, "/")
+	}
+	return peers, nil
+}
+
 type closer interface {
 	Close() error
 }
 
-// closeWithTimeout bounds cleanup of the store. A handler stuck in a slow WAL
-// sync can hold the store's writer mutex, so this prevents shutdown from
-// hanging forever even if the HTTP drain already timed out.
-func closeWithTimeout(c closer, timeout time.Duration) error {
+// closeWithTimeout bounds cleanup of a component (coordinator or store). A
+// handler stuck in a slow WAL sync can hold the store's writer mutex, so this
+// prevents shutdown from hanging forever even if the HTTP drain timed out.
+func closeWithTimeout(name string, c closer, timeout time.Duration) error {
 	done := make(chan error, 1)
 	go func() {
 		done <- c.Close()
@@ -185,11 +396,22 @@ func closeWithTimeout(c closer, timeout time.Duration) error {
 	select {
 	case err := <-done:
 		if err != nil {
-			return fmt.Errorf("close store: %w", err)
+			return fmt.Errorf("close %s: %w", name, err)
 		}
 		return nil
 	case <-timer.C:
-		return fmt.Errorf("close store: timed out after %s", timeout)
+		return fmt.Errorf("close %s: timed out after %s", name, timeout)
+	}
+}
+
+func waitChanWithTimeout(ch <-chan struct{}, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("timed out after %s", timeout)
 	}
 }
 

@@ -26,6 +26,9 @@ var (
 	// Version. The zero version is reserved for legacy unversioned entries and
 	// cannot be distinguished from them after a reopen.
 	ErrInvalidVersion = errors.New("store: versioned write requires a non-zero version")
+	// ErrLocked is returned by Open when another Store already holds the lock
+	// for the data directory.
+	ErrLocked = errors.New("store: data directory is locked by another process")
 )
 
 type writeMode uint8
@@ -71,6 +74,7 @@ type Store struct {
 	mu       sync.RWMutex // guards data only
 	data     map[string]Entry
 	dir      string
+	lockFile *os.File
 	wal      *wal.Log
 	replay   ReplayResult // immutable after Open
 	mode     writeMode    // guarded by writeMu
@@ -94,27 +98,37 @@ func Open(dir string, opts Options) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("store: create data directory: %w", err)
 	}
+	lockFile, err := acquireDirLock(dir)
+	if err != nil {
+		return nil, err
+	}
+	releaseOnErr := func(opErr error) (*Store, error) {
+		if unlockErr := releaseDirLock(lockFile); unlockErr != nil {
+			return nil, fmt.Errorf("%w (also release lock: %v)", opErr, unlockErr)
+		}
+		return nil, opErr
+	}
+
 	// A leftover temp file means an earlier compaction did not finish.
 	if err := os.Remove(filepath.Join(dir, snapshotTempName)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("store: remove stale snapshot temp: %w", err)
+		return releaseOnErr(fmt.Errorf("store: remove stale snapshot temp: %w", err))
 	}
 
 	data, snapshotBytes, err := readSnapshot(filepath.Join(dir, snapshotFileName))
 	if err != nil {
-		return nil, err
+		return releaseOnErr(err)
 	}
 
 	log, result, err := wal.Open(filepath.Join(dir, walFileName), opts.SyncPolicy)
 	if err != nil {
-		return nil, err
+		return releaseOnErr(err)
 	}
 	for i, payload := range result.Records {
 		if err := applyLogOp(payload, data); err != nil {
-			closeErr := log.Close()
-			if closeErr != nil {
-				return nil, fmt.Errorf("store: replay WAL record %d: %w (also close WAL: %v)", i, err, closeErr)
+			if closeErr := log.Close(); closeErr != nil {
+				return releaseOnErr(fmt.Errorf("store: replay WAL record %d: %w (also close WAL: %v)", i, err, closeErr))
 			}
-			return nil, fmt.Errorf("store: replay WAL record %d: %w", i, err)
+			return releaseOnErr(fmt.Errorf("store: replay WAL record %d: %w", i, err))
 		}
 	}
 
@@ -127,10 +141,11 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 
 	return &Store{
-		data: data,
-		dir:  dir,
-		wal:  log,
-		mode: mode,
+		data:     data,
+		dir:      dir,
+		lockFile: lockFile,
+		wal:      log,
+		mode:     mode,
 		replay: ReplayResult{
 			SnapshotBytes:     snapshotBytes,
 			WALRecords:        len(result.Records),
@@ -292,5 +307,9 @@ func (s *Store) Close() error {
 			s.closeErr = fmt.Errorf("store: close WAL: %w", err)
 		}
 	}
+	if err := releaseDirLock(s.lockFile); err != nil && s.closeErr == nil {
+		s.closeErr = err
+	}
+	s.lockFile = nil
 	return s.closeErr
 }
