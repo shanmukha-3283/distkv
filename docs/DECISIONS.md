@@ -170,3 +170,59 @@ One entry per milestone: what changed, why, trade-offs considered.
   - `--id`, `--peers`, `--n`, `--r`, and `--w` remain unregistered until the
     milestones that use them; unknown flags fail with exit code 2.
 
+## M4 - Consistent hashing ring (2026-12-16)
+
+- **What:** Added `internal/ring` with `New`, `AddNode`, `RemoveNode`,
+  `Lookup(key, n)`, and `Nodes`; SHA-1-derived ring positions, 100 vnodes per
+  node by default, deterministic collision tie-break, and an `RWMutex` so
+  concurrent lookups run in parallel and membership changes are serialized
+  against them. Tests cover distinct replica lists, determinism and node-order
+  independence, distribution balance (the test asserts relative standard
+  deviation at most `0.25`), join/leave key movement, error paths including
+  removing the last node, pinned hash/label positions, the zero value, and
+  concurrent lookup/`Nodes` calls with add/remove churn.
+- **Why:** M5 needs a simple, deterministic way to turn a key into an ordered
+  list of `N` replicas. Virtual nodes give reasonable balance and make
+  membership changes move only the affected keys, which is the property that
+  keeps a Dynamo-style cluster from reshuffling all data when one node joins or
+  leaves.
+- **Trade-offs:**
+  - SHA-1's first 8 bytes are used as a non-cryptographic hash. It has better
+    avalanche behaviour than FNV, and the extra CPU cost is small because
+    hashing happens per lookup and per vnode during a rebuild, not per network
+    call. FNV remains an easy swap if M8 measures hashing as a bottleneck.
+  - Membership changes rebuild and sort all vnode entries (`O(N × V log(N ×
+    V))`) instead of inserting incrementally. Rebuilding is simpler, makes
+    removal leak-free, and is cheap for 3 to 5 nodes; incremental structures
+    would matter only at much larger scale.
+  - The ring stores logical node IDs, not addresses. This keeps routing
+    separate from transport configuration, at the cost of M5 having to map IDs
+    to peer URLs.
+  - `Lookup` returns an error when `n` exceeds the number of distinct nodes
+    rather than returning a short list, so callers cannot mistake an
+    under-replicated preference list for a full one. Empty rings and
+    non-positive counts are also errors, never partial results.
+  - Equal hash positions are ordered by node ID and then vnode index. This
+    makes collisions deterministic across processes without requiring a
+    consistent ordering of map iteration.
+  - The ring has no health awareness and no concept of suspect/down nodes.
+    M5/M6 must skip failed replicas and repair them; keeping health out of the
+    ring avoids coupling membership changes to failure detection.
+  - Membership is static per process. Dynamic discovery/gossip remains an M9
+    stretch goal; M7 will pass a static peer list.
+  - All nodes have equal weight. Per-node capacity or rack-awareness weighting
+    is out of scope; a weighted ring would multiply vnode counts and add
+    configuration that this project does not need.
+  - The zero value is a valid empty ring with default vnodes. This matches Go
+    conventions and avoids a nil-map panic, but `New` is still the clearest way
+    to construct a configured ring.
+  - The balance and key-movement tests use fixed thresholds (relative standard
+    deviation at most `0.25`, join moved fraction in `[0.15, 0.35]`) as
+    deterministic correctness bounds. They are not performance claims and are
+    not recorded in `docs/RESULTS.md`. A pinned hash vector guards the vnode
+    label format and hash function, since changing either would make
+    mixed-version nodes disagree about ring positions.
+  - No node flags or `/ring` HTTP endpoint were added in M4. The package is
+    consumed by M5 first; exposing membership over HTTP can wait until the
+    cluster milestone needs it.
+

@@ -4,12 +4,13 @@ Target: a Dynamo-style distributed, fault-tolerant key-value store written in
 Go. Planned features are consistent hashing, replication with quorum reads and
 writes, a write-ahead log, failure detection, and repair.
 
-> **Status: M3 HTTP API.** `internal/store` provides a mutex-safe store with
-> optional durability through a CRC-checked WAL and snapshots (`internal/wal`).
-> `internal/api` and `cmd/distkv` serve a single-node HTTP API (`/kv/{key}`,
-> `/health`, `/metrics`). Consistent hashing, replication, and failure recovery
-> are not implemented yet. See [docs/PLAN.md](docs/PLAN.md) for the milestone
-> order.
+> **Status: M4 consistent hashing ring.** `internal/store` provides a
+> mutex-safe store with optional durability through a CRC-checked WAL and
+> snapshots (`internal/wal`), `internal/api` and `cmd/distkv` serve a
+> single-node HTTP API (`/kv/{key}`, `/health`, `/metrics`), and
+> `internal/ring` maps keys to ordered replica lists with virtual nodes.
+> Replication and failure recovery are not implemented yet. See
+> [docs/PLAN.md](docs/PLAN.md) for the milestone order.
 
 ## Requirements
 
@@ -46,8 +47,9 @@ Note that `gofmt -l .` exits successfully even when it lists unformatted files;
 ## Layout
 
 Implemented: `internal/store` (in-memory map, snapshots, compaction),
-`internal/wal` (CRC-framed append-only log), and `internal/api` (HTTP handlers
-and counters). Everything else below is planned.
+`internal/wal` (CRC-framed append-only log), `internal/api` (HTTP handlers and
+counters), and `internal/ring` (consistent hash ring with virtual nodes).
+Everything else below is planned.
 
 ```text
 cmd/distkv/             node entrypoint and HTTP server lifecycle

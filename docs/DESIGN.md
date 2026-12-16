@@ -1,10 +1,11 @@
 # distkv design
 
-> **Status: M3 HTTP API.** `internal/store` implements a mutex-safe map with
-> optional WAL/snapshot durability, `internal/wal` provides the log, and
-> `internal/api` plus `cmd/distkv` serve the single-node HTTP API. The
-> distributed architecture and request flow below remain the target design for
-> later milestones in [PLAN.md](PLAN.md).
+> **Status: M4 consistent hashing ring.** `internal/store` implements a
+> mutex-safe map with optional WAL/snapshot durability, `internal/wal` provides
+> the log, `internal/api` plus `cmd/distkv` serve the single-node HTTP API, and
+> `internal/ring` maps keys to ordered replica lists. The distributed
+> architecture and request flow below remain the target design for later
+> milestones in [PLAN.md](PLAN.md).
 
 ## Goal
 
@@ -155,6 +156,68 @@ is alive, not that the disk or WAL is healthy. There is no authentication or
 TLS; the default listens only on loopback, so exposing the node requires an
 explicit non-loopback `--addr` (which logs a warning). One process per data
 directory is assumed until a file lock arrives in M7.
+
+## Implemented in M4: consistent hashing ring
+
+`internal/ring.Ring` maps a key to an ordered list of physical nodes. The
+coordinator in M5 will use the first `N` entries as its preference list, so the
+ring deliberately returns node IDs only: network addresses stay in the M5
+transport configuration.
+
+**Positions.** Every physical node owns `V` virtual nodes (vnodes), `100` by
+default. Vnode `i` of node `id` is hashed from the label `id + "#" + i`; a key
+is hashed directly. The hash is the first 8 bytes of SHA-1, read as a big-endian
+`uint64`. SHA-1 is used as a non-cryptographic hash because it has good
+avalanche behaviour: a one-character key change should land in an unrelated
+place on the ring. FNV is faster, but hashing happens once per lookup and once
+per vnode during a membership rebuild, so the cost is small compared with the
+network calls in M5.
+
+**Lookup.** All vnode positions are kept in one slice sorted by `(hash, node,
+vnode)`. `Lookup(key, n)` hashes the key, binary-searches for the first entry
+at or after that hash, wraps to the start if needed, and walks clockwise until
+it has collected `n` distinct physical nodes. Equal hashes are ordered by node
+ID and vnode index, so collisions are deterministic. The result is a fresh
+slice; callers cannot mutate ring state through it.
+
+**Membership changes.** `AddNode` and `RemoveNode` rebuild the sorted entry
+slice from the node set under a write lock. A full rebuild builds `N × V`
+entries and sorts them in `O(N × V log(N × V))`, which is negligible for the 3
+to 5 node cluster in this project, and it avoids stale-vnode bugs that
+incremental insertion and removal can introduce. Lookups take only the read
+lock, so readers run concurrently with each other and block only while
+membership changes. Removing a node deletes all of its vnodes; adding it back
+recreates exactly the same positions.
+
+**Virtual nodes and balance.** A single hash position per node would leave one
+node owning a large or tiny arc by chance. Many vnodes split each node's
+ownership into small arcs, which spreads keys more evenly. With vnodes, adding
+or removing one node moves only keys whose clockwise successor changed: for
+primary ownership, roughly `1/(N+1)` of keys on a join and `1/N` on a leave,
+instead of remapping almost everything as `hash(key) mod N` would. The balance
+test uses 10,000 fixed keys and asserts that the relative standard deviation of
+primary-key counts is at most `0.25`. The join and leave tests use 5,000 fixed
+keys and measure primary ownership with `Lookup(key, 1)`: a join must move only
+keys whose new primary is the joining node, with moved fraction in `[0.15,
+0.35]` (theoretical `1/(N+1) = 0.25`), and a leave must not change the primary
+of keys owned by another node. Replica lists of more than one node can still
+change for keys whose primary did not move; that is expected. These thresholds
+are correctness bounds for deterministic tests, not benchmark results.
+
+**Errors.** `Lookup` rejects a non-positive replica count (`ErrInvalidCount`),
+an empty ring (`ErrEmptyRing`), and a request for more distinct nodes than the
+ring contains (`ErrNotEnoughNodes`); it never returns a partial list. `New` and
+`AddNode` reject empty (`ErrInvalidNode`) and duplicate (`ErrDuplicateNode`)
+node IDs; `RemoveNode` rejects empty (`ErrInvalidNode`) and unknown
+(`ErrUnknownNode`) node IDs. Failed mutations leave the ring unchanged. The
+zero value is an empty ring with the default vnode count.
+
+**Limits.** Membership is static in each process; there is no gossip or
+automatic discovery (M9 is a possible stretch). The ring has no health
+awareness, so M5 and M6 must skip failed replicas and handle read repair. All
+nodes have equal weight; rack awareness and per-node capacity weighting are out
+of scope. Memory is `O(N × V)` entries, which is fine for a small cluster but
+would need a different structure at thousands of nodes.
 
 ## Target architecture
 
